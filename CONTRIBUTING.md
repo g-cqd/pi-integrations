@@ -27,6 +27,7 @@ Each domain can be tested in isolation:
 | Codex Subscription (`src/domains/codex`) | `bun run test:codex` |
 | Antigravity (`src/domains/agy`) | `bun run test:agy` |
 | Spettro (`src/domains/spettro`) | `bun run test:spettro` |
+| Mistral (`src/domains/mistral`) | `bun run test:mistral` |
 | Mistral Vibe (`src/domains/mistral-vibe`) | `bun run test:mistral-vibe` |
 | Decision Router & Apple Foundation Models | `bun run test:decision-router` |
 | Package & Harness Contracts | `bun run test:contracts` |

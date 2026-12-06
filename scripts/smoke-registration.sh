@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline registration smoke test for all eight domains. Makes no network request.
+# Offline registration smoke test for all nine domains. Makes no network request.
 #
 # Pi lists a provider only when it has a credential, and these domains accept no
 # API-key configuration, so this writes synthetic OAuth credentials into an
@@ -23,6 +23,7 @@ cred() { printf '"%s": {"type": "oauth", "access": "ci-synthetic", "refresh": "c
   cred codex-subscription; echo ","
   cred agy-subscription ', "projectId": "ci-synthetic-project"'; echo ","
   cred spettro; echo ","
+  cred mistral; echo ","
   cred mistral-vibe; echo ","
   cred copilot-vscode; echo ","
   cred apple-foundation
@@ -37,6 +38,8 @@ grep -qE "^claude-subscription[[:space:]]"                       "$OUT" || fail 
 grep -qE "^codex-subscription[[:space:]]"                        "$OUT" || fail "codex-subscription not registered"
 grep -qE "^agy-subscription[[:space:]]+agy-catalog-loading"      "$OUT" || fail "agy-subscription placeholder missing"
 grep -qE "^spettro[[:space:]]+spettro-catalog-loading"           "$OUT" || fail "spettro placeholder missing"
+grep -qE "^mistral[[:space:]]+mistral-large-4[[:space:]]"         "$OUT" || fail "mistral mistral-large-4 missing"
+grep -qE "^mistral[[:space:]]+zai-glm-5-3[[:space:]]"           "$OUT" || fail "mistral zai-glm-5-3 missing"
 grep -qE "^mistral-vibe[[:space:]]+mistral-large-4[[:space:]]"   "$OUT" || fail "mistral-vibe mistral-large-4 missing"
 grep -qE "^mistral-vibe[[:space:]]+zai-glm-5-3[[:space:]]"       "$OUT" || fail "mistral-vibe zai-glm-5-3 missing"
 grep -qE "^copilot-vscode[[:space:]]+copilot-catalog-loading"     "$OUT" || fail "copilot-vscode placeholder missing"
@@ -44,4 +47,5 @@ grep -qE "^apple-foundation[[:space:]]+apple-foundation-local"   "$OUT" || fail 
 grep -qE "^decision-router[[:space:]]+router[[:space:]]"         "$OUT" || fail "decision-router/router missing"
 grep -qE "^decision-router[[:space:]]+auto[[:space:]]"           "$OUT" || fail "decision-router/auto missing"
 [ "$(grep -cE '^mistral-vibe[[:space:]]' "$OUT")" -gt 1 ]         || fail "mistral-vibe must list the whole catalog, not one model"
-echo "OK: eight domains registered ($(grep -cE '^(claude|codex|agy)-subscription[[:space:]]' "$OUT") subscription models, placeholders for agy/spettro/copilot, the Mistral catalog, Apple Foundation Models, and Decision Router virtual models)"
+[ "$(grep -cE '^mistral[[:space:]]' "$OUT")" -gt 1 ]           || fail "mistral must list the whole catalog, not one model"
+echo "OK: nine domains registered ($(grep -cE '^(claude|codex|agy)-subscription[[:space:]]' "$OUT") subscription models, placeholders for agy/spettro/copilot, the Mistral catalog, Apple Foundation Models, and Decision Router virtual models)"
