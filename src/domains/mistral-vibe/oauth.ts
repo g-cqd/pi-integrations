@@ -146,13 +146,20 @@ export interface ValidatedIdToken {
 	subject: string;
 }
 
-/** Payload-level ID token checks: audience, nonce (on login), and expiry in the future. */
+/**
+ * Payload-level ID token checks, mirroring the Vibe CLI's ``CodeIDToken``
+ * validation: ``iss`` is the issuer, ``aud`` is the CLI client (the audience
+ * parameter on the authorization request scopes the *access token* to the API;
+ * the ID token itself is issued to the client, which is why the platform
+ * gateway accepts it), a 30-second expiry leeway, and the nonce on login.
+ */
 export function validatedIdToken(token: string, checks: { nonce?: string; now: number }): ValidatedIdToken {
 	const payload = jwtPayload(token);
 	if (!payload) throw new Error("OIDC ID token is malformed.");
+	if (payload.iss !== ISSUER) throw new Error("OIDC ID token is from the wrong issuer.");
 	const audiences = payload.aud;
 	const list = Array.isArray(audiences) ? audiences : [audiences];
-	if (!list.includes(AUDIENCE)) throw new Error("OIDC ID token is for the wrong audience.");
+	if (!list.includes(CLIENT_ID)) throw new Error("OIDC ID token is for the wrong audience.");
 	if (checks.nonce !== undefined && payload.nonce !== checks.nonce) {
 		throw new Error("OIDC ID token nonce mismatch; restart /login.");
 	}
@@ -161,7 +168,7 @@ export function validatedIdToken(token: string, checks: { nonce?: string; now: n
 		throw new Error("OIDC ID token has no expiry.");
 	}
 	const expiresAtMs = expires * 1000;
-	if (expiresAtMs <= checks.now) throw new Error("OIDC ID token has expired; sign in again.");
+	if (expiresAtMs + 30_000 <= checks.now) throw new Error("OIDC ID token has expired; sign in again.");
 	const subject = payload.sub;
 	if (typeof subject !== "string" || !subject) throw new Error("OIDC ID token has no subject.");
 	return { expiresAtMs, subject };

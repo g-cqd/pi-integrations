@@ -17,9 +17,12 @@ const discovery = {
 	jwks_uri: "https://auth.mistral.ai/.well-known/jwks.json",
 };
 
+const CLIENT_ID = "829da7e7-628f-4795-829a-8cca609c76d4";
+
 function idToken(payload: Record<string, unknown> = {}): string {
 	return syntheticJwt({
-		aud: "https://api.mistral.ai",
+		iss: "https://auth.mistral.ai",
+		aud: CLIENT_ID,
 		nonce: RANDOM,
 		exp: Math.floor((NOW + 3600_000) / 1000),
 		sub: "auth0|synthetic-subject",
@@ -175,8 +178,9 @@ for (const patch of [
 
 for (const [label, payload] of [
 	["a wrong nonce", tokenResponse({ id_token: idToken({ nonce: "other-nonce" }) })],
-	["a wrong audience", tokenResponse({ id_token: idToken({ aud: "https://other.example" }) })],
-	["an expired ID token", tokenResponse({ id_token: idToken({ exp: Math.floor(NOW / 1000) }) })],
+	["a wrong audience", tokenResponse({ id_token: idToken({ aud: "https://api.mistral.ai" }) })],
+	["a wrong issuer", tokenResponse({ id_token: idToken({ iss: "https://auth.example.com" }) })],
+	["an expired ID token", tokenResponse({ id_token: idToken({ exp: Math.floor((NOW - 60_000) / 1000) }) })],
 	["no ID token", tokenResponse({ id_token: undefined })],
 	["no refresh token", tokenResponse({ refresh_token: undefined })],
 ] as const) {
@@ -191,8 +195,8 @@ for (const [label, payload] of [
 
 for (const [label, payload] of [
 	["no ID token", tokenResponse({ id_token: undefined })],
-	["an expired ID token", tokenResponse({ id_token: idToken({ exp: Math.floor(NOW / 1000) }) })],
-	["a wrong audience", tokenResponse({ id_token: idToken({ aud: "https://other.example" }) })],
+	["an expired ID token", tokenResponse({ id_token: idToken({ exp: Math.floor((NOW - 60_000) / 1000) }) })],
+	["a wrong audience", tokenResponse({ id_token: idToken({ aud: "https://api.mistral.ai" }) })],
 ] as const) {
 	test(`a refresh rejects a renewed token with ${label}`, async () => {
 		const f = fixture([discovery, payload]);
