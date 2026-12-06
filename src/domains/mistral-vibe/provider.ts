@@ -6,7 +6,9 @@
  * The stored credential keeps the ID token in `access` (the request
  * credential), the refresh token in `refresh`, the ID token's expiry in
  * `expires` (Pi refreshes before it passes), and the discovered tenant ids in
- * `env`, which interpolate into the declared header templates.
+ * `env`, which interpolate into the declared header templates. Every
+ * completion also rides the Vibe attribution in its body's `metadata`, so
+ * the request lands in the Vibe quota marts rather than API usage.
  */
 import type { OAuthLoginCallbacks } from "@earendil-works/pi-ai/compat";
 import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
@@ -14,11 +16,11 @@ import { generatePKCE } from "../../shared/pkce.ts";
 import { startLoopback, type LoopbackServer } from "../../shared/loopback.ts";
 import { validSecret, type HttpOptions } from "../../shared/index.ts";
 import { selectMistralCatalog } from "../mistral/provider.ts";
+import { VIBE_VERSION, withVibeAttribution } from "./attribution.ts";
 import {
 	AUDIENCE,
 	CLIENT_ID,
 	REDIRECT_URI,
-	VIBE_USER_AGENT,
 	buildAuthorizeUrl,
 	discoverEndpoints,
 	discoverWorkspace,
@@ -41,7 +43,7 @@ export const PROVIDER_ID = "mistral-vibe";
 export const TENANT_HEADERS = {
 	"x-external-organization-id": "$VIBE_ORG_ID",
 	"x-external-workspace-id": "$VIBE_WORKSPACE_ID",
-	"user-agent": VIBE_USER_AGENT,
+	"user-agent": `Mistral-Vibe/${VIBE_VERSION}`,
 } as const;
 
 const LOOPBACK_PORT = 8766;
@@ -122,7 +124,8 @@ export function createMistralVibeProvider(deps: Dependencies): ProviderConfig {
 		baseUrl: AUDIENCE,
 		api: "mistral-conversations",
 		models: deps.models,
-		streamSimple: deps.streamSimple,
+		streamSimple: (model, context, options) =>
+			deps.streamSimple(model, context, withVibeAttribution(options ?? {}, context.messages)),
 		headers: { ...TENANT_HEADERS },
 		oauth: {
 			name: "Mistral Vibe (Vibe CLI sign-in)",

@@ -25,8 +25,6 @@ export const AUDIENCE = "https://api.mistral.ai";
 export const REDIRECT_URI = "http://127.0.0.1:8766/callback";
 export const SCOPE = "openid offline_access email profile";
 export const WORKSPACES_ENDPOINT = "https://api.mistral.ai/v1/users/me/workspaces";
-/** User-Agent the Vibe CLI family identifies with on platform requests. */
-export const VIBE_USER_AGENT = "Mistral-Vibe/3.2.1";
 
 const WORKSPACE_PAGE_SIZE = 100;
 const WORKSPACE_MAX_PAGES = 10;
