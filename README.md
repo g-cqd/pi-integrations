@@ -11,7 +11,7 @@ Modular subscription, local-model, and decision-routing integrations for [Pi](ht
 
 ## Highlights
 
-- **Eight Independently Loadable Domains** — Claude, OpenAI Codex, Google Antigravity (`agy`), Spettro, Mistral Vibe, experimental VS Code-style Copilot, On-Device Apple Foundation Models (`FoundationModels`), and a synthetic System One **Decision Router**.
+- **Nine Independently Loadable Domains** — Claude, OpenAI Codex, Google Antigravity (`agy`), Spettro, Mistral, Mistral Vibe, experimental VS Code-style Copilot, On-Device Apple Foundation Models (`FoundationModels`), and a synthetic System One **Decision Router**.
 - **System One Decision Routing (`decision-router`)** — Pairs zero-token single-pass semantic classification (`vllm-d3-lite`, `Laya`, `Jev`) with a multi-objective utility scorer that weighs **estimated accuracy**, **estimated latency**, **live subscription quota headroom**, **per-token pricing**, **zero-cost model promotion**, and **prompt-cache stickiness**.
 - **On-Device Apple Foundation Models (`apple-foundation`)** — Zero-cost, private local 3B inference on macOS 26+ Apple Silicon via a cached native Swift bridge (`apple-fm-bridge-v2`), auto-enabled out of the box and exposing every active Pi tool and its full JSON Schema options via `@Generable` guided generation.
 - **Zero Bundled Secrets** — Every remote domain signs in through `/login`. Antigravity's desktop OAuth client secret is automatically discovered in memory from your installed `agy` binary and verified against Google's token endpoint without ever being committed or written to disk.
@@ -30,7 +30,8 @@ Modular subscription, local-model, and decision-routing integrations for [Pi](ht
 | **Antigravity (`agy`)** | `agy-subscription` | Google OAuth pasted code + automatic local binary client-secret discovery | Live Cloud Code catalog (`gemini-4-argon-*`, `gemini-3.8-flash-*`, `claude-opus-5-5-*`, `claude-sonnet-5-5-*`, `gpt-oss-120b-medium`) | [docs/domains/agy.md](docs/domains/agy.md) |
 | **Spettro** | `spettro` | Browser device session + polling | Live `/v1/models` catalog discovered from your signed-in account | [docs/domains/spettro.md](docs/domains/spettro.md) |
 | **Copilot (VS Code-style)** | `copilot-vscode` | GitHub device approval using the source-published VS Code OAuth client | Account catalog + Responses / Messages / Chat Completions; official Copilot pricing with cached refresh; quota footer bar (live quota/billing parity unverified) | [docs/domains/copilot.md](docs/domains/copilot.md) |
-| **Mistral Vibe** | `mistral-vibe` | Browser approval + PKCE polling/exchange | Service-issued API key across Pi's full Mistral catalog (incl. **Mistral Large 4**, `mistral-large-4`, 1M context, and the `zai-glm-5-*` reasoning models) | [docs/domains/mistral-vibe.md](docs/domains/mistral-vibe.md) |
+| **Mistral** | `mistral` | Browser approval + PKCE polling/exchange | Service-issued API key across Pi's full Mistral catalog (incl. **Mistral Large 4**, `mistral-large-4`, 1M context, and the `zai-glm-5-*` reasoning models) | [docs/domains/mistral.md](docs/domains/mistral.md) |
+| **Mistral Vibe** | `mistral-vibe` | Vibe CLI OIDC sign-in (loopback `:8766` / paste) | ID-token + tenant headers — authenticates as the Vibe CLI, consuming the account's Vibe subscription credits; Pi's full Mistral catalog | [docs/domains/mistral-vibe.md](docs/domains/mistral-vibe.md) |
 
 > [!IMPORTANT]
 > **Experimental & Unofficial.** A successful login is not proof of inference entitlement, subscription billing, model availability, or zero charges. Model catalogs narrow what is *offered*, not what is permitted; a `403` or `429` from an inference request is still the authoritative signal. Review each provider's terms before signing in. This project is not affiliated with the providers or Pi maintainers.
@@ -98,7 +99,8 @@ Run **`/login`** inside Pi to authenticate the subscriptions you use:
 - **Antigravity Subscription (experimental)** — automatically discovers and verifies the OAuth client secret from your installed `agy` binary (or `AGY_OAUTH_CLIENT_SECRET`), opens the Google sign-in link, and resolves your Cloud Code project (`aicode-consumers`).
 - **Spettro Subscription** — opens the browser approval link and polls until your device key is issued.
 - **Copilot — VS Code-style (experimental)** — GitHub device approval, Copilot session-token exchange, then account model discovery. Independent of Pi's built-in `github-copilot`; [limitations and validation plan](docs/domains/copilot.md).
-- **Mistral Vibe (experimental)** — opens the Mistral Console approval link and exchanges the PKCE grant for a key.
+- **Mistral (experimental)** — opens the Mistral Console approval link and exchanges the PKCE grant for an API key.
+- **Mistral Vibe** — signs in with the Vibe CLI's own OIDC protocol (loopback `:8766`, falling back to pasting the redirect URL), so requests authenticate as the Vibe CLI and use its subscription credits.
 - **Apple Foundation Models (On-Device)** — already auto-enabled on macOS 26+ Apple Silicon; running `/login` explicitly verifies `SystemLanguageModel.default.availability` and saves the marker credential.
 
 ### 3. Select a Model or Use the Decision Router (`/model`)
@@ -158,7 +160,8 @@ src/
     copilot/                Source-derived VS Code-style auth + Copilot session/catalog transport
     agy/                    Google OAuth + in-memory binary secret discovery + cloudcode-pa stream
     spettro/                Device-session polling + live /v1/models catalog
-    mistral-vibe/           Console PKCE polling + API-key exchange (Pi's full Mistral catalog)
+    mistral/                Console PKCE polling + API-key exchange (Pi's full Mistral catalog)
+    mistral-vibe/           Vibe CLI OIDC + tenant discovery (subscription credits; Pi's full Mistral catalog)
     apple-foundation/       macOS 26+ FoundationModels native Swift bridge + @Generable tools
     decision-router/        System One classifier client + live quota probes + utility router
 scripts/
@@ -178,6 +181,7 @@ scripts/
   - [Copilot — VS Code-style (experimental)](docs/domains/copilot.md)
   - [Antigravity (`agy`) Subscription](docs/domains/agy.md)
   - [Spettro Subscription](docs/domains/spettro.md)
+  - [Mistral](docs/domains/mistral.md)
   - [Mistral Vibe](docs/domains/mistral-vibe.md)
 - **Protocol Verification & Pricing:**
   - [Per-Token Pricing Verification (`bun run verify:pricing`)](docs/pricing.md)
@@ -204,6 +208,7 @@ bun run test:claude
 bun run test:codex
 bun run test:agy
 bun run test:spettro
+bun run test:mistral
 bun run test:mistral-vibe
 bun run test:decision-router
 bun run test:shared
