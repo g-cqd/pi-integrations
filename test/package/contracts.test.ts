@@ -66,15 +66,12 @@ test("sign-in is the only credential path: no registered provider declares API-k
 	assert.ok(f.providers.get("mistral-vibe")!.headers, "mistral-vibe resolves tenant headers from the credential");
 });
 
-test("the Mistral domains offer Pi's whole Mistral catalog", () => {
+test("Mistral preserves Pi's native catalog and Vibe includes the built-in models", () => {
 	const f = fakePi();
 	mistral(f.pi); mistralVibe(f.pi);
-	for (const id of ["mistral", "mistral-vibe"]) {
-		const ids = (f.providers.get(id)!.models ?? []).map((m) => m.id);
-		assert.deepEqual(ids, getModels("mistral").map((m) => m.id));
-		assert.ok(ids.includes("mistral-large-4"), "Mistral Large 4 stays available");
-		assert.ok(ids.includes("zai-glm-5-3"), "the GLM models the sign-in key answers are listed");
-	}
+	assert.equal(f.providers.get("mistral")!.models, undefined);
+	const vibeIds = new Set(f.providers.get("mistral-vibe")!.models?.map((model) => model.id));
+	for (const { id } of getModels("mistral")) assert.ok(vibeIds.has(id), `${id} stays available`);
 });
 
 test("the Codex domain reuses Pi's Codex catalog and the Codex responses API", () => {
@@ -150,7 +147,7 @@ test("every domain's registered config is complete enough for Pi to use", () => 
 		assert.equal(typeof config.name, "string", `${id} needs a name`);
 		assert.ok((config.name as string).length > 0, `${id} needs a non-empty name`);
 		assert.equal(typeof config.api, "string", `${id} needs an api id`);
-		assert.ok(Array.isArray(config.models) && config.models.length > 0, `${id} needs at least one model`);
+		if (id !== "mistral") assert.ok(Array.isArray(config.models) && config.models.length > 0, `${id} needs at least one model`);
 		assert.equal(typeof config.streamSimple, "function", `${id} needs streamSimple`);
 		const oauth = config.oauth;
 		assert.ok(oauth, `${id} needs oauth`);
@@ -188,7 +185,7 @@ test("each domain initially exposes a catalog or a guarded placeholder", () => {
 	const f = fakePi();
 	claude(f.pi); codex(f.pi); agy(f.pi); spettro(f.pi); mistral(f.pi); mistralVibe(f.pi); copilot(f.pi);
 	for (const [id, config] of f.providers) {
-		const models = config.models ?? [];
+		const models = id === "mistral" ? getModels(id) : config.models ?? [];
 		assert.ok(models.length > 0, `${id} must list at least one model`);
 		for (const model of models) {
 			assert.equal(typeof model.id, "string", `${id} has a model without an id`);

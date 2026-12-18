@@ -31,7 +31,7 @@ const CONSOLE = "https://console.mistral.ai";
 const AUTH_API = CONSOLE + "/api";
 
 interface Dependencies extends HttpOptions {
-	models: NonNullable<ProviderConfig["models"]>;
+	models?: ProviderConfig["models"];
 	streamSimple: NonNullable<ProviderConfig["streamSimple"]>;
 	now?: () => number;
 	sleep?: typeof waitFor;

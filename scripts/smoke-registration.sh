@@ -30,6 +30,8 @@ cred() { printf '"%s": {"type": "oauth", "access": "ci-synthetic", "refresh": "c
   echo "}"
 } > "$DIR/auth.json"
 
+printf '%s\n' '{"mistral":{"lastModified":4102444800000,"models":[{"type":"chat","provider":"mistral","api":"mistral-conversations","baseUrl":"https://api.mistral.ai","id":"synthetic-mistral-cached","name":"Synthetic Cached Model","reasoning":false,"input":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0},"contextWindow":8192,"maxTokens":1024}]}}' > "$DIR/models-store.json"
+
 OUT="$DIR/models.txt"
 PI_CODING_AGENT_DIR="$DIR" $PI_CMD --offline --no-mcp --no-extensions -e . --list-models > "$OUT"
 
@@ -48,4 +50,7 @@ grep -qE "^decision-router[[:space:]]+router[[:space:]]"         "$OUT" || fail 
 grep -qE "^decision-router[[:space:]]+auto[[:space:]]"           "$OUT" || fail "decision-router/auto missing"
 [ "$(grep -cE '^mistral-vibe[[:space:]]' "$OUT")" -gt 1 ]         || fail "mistral-vibe must list the whole catalog, not one model"
 [ "$(grep -cE '^mistral[[:space:]]' "$OUT")" -gt 1 ]           || fail "mistral must list the whole catalog, not one model"
+for provider in mistral mistral-vibe; do
+  grep -qE "^${provider}[[:space:]]+synthetic-mistral-cached[[:space:]]" "$OUT" || fail "$provider ignored the cached Mistral model"
+done
 echo "OK: nine domains registered ($(grep -cE '^(claude|codex|agy)-subscription[[:space:]]' "$OUT") subscription models, placeholders for agy/spettro/copilot, the Mistral catalog, Apple Foundation Models, and Decision Router virtual models)"
