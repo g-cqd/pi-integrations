@@ -15,11 +15,16 @@
  * Probes are non-fatal, bounded by a short timeout, and cached per provider so
  * routing adds zero network latency on warm turns.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { requestText, validSecret, type FetchImplementation } from "../../shared/index.ts";
-import { DEFAULT_BASE_URL as AGY_BASE_URL, USER_AGENT as AGY_USER_AGENT } from "../agy/cloudcode.ts";
+import { agyUserAgent, PROJECT_ID_RE, resolveBaseUrl } from "../agy/cloudcode.ts";
+import { KNOWN_AGY_VERSION, type AgyVersionResolver } from "../agy/versions.ts";
+import { claudeUserAgent, KNOWN_CLAUDE_VERSION, type ClaudeVersionResolver } from "../claude/versions.ts";
+import { codexUserAgent, KNOWN_CODEX_VERSION, type CodexVersionResolver } from "../codex/versions.ts";
+
+const MAX_AUTH_STORE_BYTES = 2 * 1024 * 1024;
 
 export interface ProviderQuotaSnapshot {
 	provider: string;
@@ -47,7 +52,10 @@ export type ReadAuthStore = () => Record<string, StoredAuthEntry>;
 export const defaultReadAuthStore: ReadAuthStore = () => {
 	const dir = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
 	try {
-		const raw = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8"));
+		const path = join(dir, "auth.json");
+		const info = statSync(path);
+		if (!info.isFile() || info.size > MAX_AUTH_STORE_BYTES) return {};
+		const raw = JSON.parse(readFileSync(path, "utf8"));
 		return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, StoredAuthEntry>) : {};
 	} catch {
 		return {};
@@ -149,12 +157,17 @@ export interface QuotaTrackerOptions {
 	readAuthStore?: ReadAuthStore;
 	now?: () => number;
 	ttlMs?: number;
+	env?: Record<string, string | undefined>;
+	claudeVersions?: ClaudeVersionResolver;
+	codexVersions?: CodexVersionResolver;
+	agyVersions?: AgyVersionResolver;
 }
 
 export function createQuotaTracker(opts: QuotaTrackerOptions = {}) {
 	const cache = new Map<string, ProviderQuotaSnapshot>();
 	const now = opts.now ?? Date.now;
 	const readAuth = opts.readAuthStore ?? defaultReadAuthStore;
+	const env = opts.env ?? process.env;
 
 	async function fetchOne(provider: string, auth: StoredAuthEntry | undefined, signal?: AbortSignal): Promise<ProviderQuotaSnapshot> {
 		const ts = now();
@@ -169,13 +182,14 @@ export function createQuotaTracker(opts: QuotaTrackerOptions = {}) {
 		const reqSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
 		try {
 			if (provider === "claude-subscription") {
+				const claudeVer = opts.claudeVersions ? await opts.claudeVersions(reqSignal) : KNOWN_CLAUDE_VERSION;
 				const { response, text } = await requestText("https://api.anthropic.com/api/oauth/usage", {
 					method: "GET",
 					headers: {
 						Authorization: `Bearer ${token}`,
 						"anthropic-version": "2023-06-01",
 						"anthropic-beta": "oauth-2025-04-20",
-						"User-Agent": "claude-cli/2.1.301 (external, cli)",
+						"User-Agent": claudeUserAgent(claudeVer),
 						Accept: "application/json",
 					},
 				}, { fetchImpl: opts.fetchImpl, signal: reqSignal });
@@ -184,11 +198,12 @@ export function createQuotaTracker(opts: QuotaTrackerOptions = {}) {
 					if (parsed) return parsed;
 				}
 			} else if (provider === "codex-subscription") {
+				const codexVer = opts.codexVersions ? await opts.codexVersions(reqSignal) : KNOWN_CODEX_VERSION;
 				const { response, text } = await requestText("https://chatgpt.com/backend-api/codex/usage", {
 					method: "GET",
 					headers: {
 						Authorization: `Bearer ${token}`,
-						"User-Agent": "codex-cli/0.163.0",
+						"User-Agent": codexUserAgent(codexVer),
 						Accept: "application/json",
 					},
 				}, { fetchImpl: opts.fetchImpl, signal: reqSignal });
@@ -197,14 +212,17 @@ export function createQuotaTracker(opts: QuotaTrackerOptions = {}) {
 					if (parsed) return parsed;
 				}
 			} else if (provider === "agy-subscription") {
-				const project = typeof auth?.projectId === "string" && auth.projectId ? auth.projectId : "aicode-consumers";
-				const { response, text } = await requestText(`${AGY_BASE_URL}/v1internal:retrieveUserQuotaSummary`, {
+				const rawProject = auth?.projectId;
+				const project = typeof rawProject === "string" && PROJECT_ID_RE.test(rawProject) ? rawProject : "aicode-consumers";
+				const agyVer = opts.agyVersions ? await opts.agyVersions(reqSignal) : KNOWN_AGY_VERSION;
+				const agyBase = resolveBaseUrl(env);
+				const { response, text } = await requestText(`${agyBase}/v1internal:retrieveUserQuotaSummary`, {
 					method: "POST",
 					headers: {
 						Authorization: `Bearer ${token}`,
 						"Content-Type": "application/json",
 						Accept: "application/json",
-						"User-Agent": AGY_USER_AGENT,
+						"User-Agent": agyUserAgent(agyVer),
 					},
 					body: JSON.stringify({ project }),
 				}, { fetchImpl: opts.fetchImpl, signal: reqSignal });

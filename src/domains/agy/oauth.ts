@@ -10,7 +10,7 @@
  *   4. fallback scan of a locally installed `agy` binary if Google rotated the secret.
  * Token requests carry `User-Agent: Go-http-client/2.0` matching the shipped `agy` CLI.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -65,9 +65,11 @@ export function secretFromEnv(env: Record<string, string | undefined> = process.
 /** Reads a secret file. Injected so tests never touch the filesystem. */
 export type ReadSecretFile = (path: string) => string | undefined;
 
-/** A file read that tolerates a missing or unreadable file. */
+/** A file read that tolerates a missing or unreadable file, capped at 4 KiB. */
 export const readSecretFileSync: ReadSecretFile = (path) => {
 	try {
+		const info = statSync(path);
+		if (!info.isFile() || info.size > 4096) return undefined;
 		return readFileSync(path, "utf8").trim() || undefined;
 	} catch {
 		return undefined; // absent, unreadable, or a directory: treat as unset

@@ -195,7 +195,7 @@ test("Swift bridge source compiles cleanly with swiftc and reports live availabi
 	const tempDir = join(tmpdir(), `pi-apple-fm-bridge-test-${Date.now()}`);
 	try {
 		const binaryPath = await ensureSwiftBridgeBinary(process.env, tempDir);
-		assert.ok(binaryPath.endsWith("apple-fm-bridge-v2"));
+		assert.match(binaryPath, /apple-fm-bridge-[0-9a-f]{16}$/);
 		const status = await checkAppleFoundationAvailability();
 		assert.equal(typeof status.available, "boolean");
 	} finally {

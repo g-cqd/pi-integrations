@@ -32,6 +32,12 @@ Please use **[GitHub Private Vulnerability Reporting](https://github.com/g-cqd/p
 - **Strict Allowlisted Projection:** Cached models from `models-store.json` are size-capped (2 MiB), validated field-by-field, and projected into fresh allowlisted objects that never carry `headers` into `extension.models` (preventing Pi's `!command` shell execution and `$ENV` exfiltration).
 - **Shell-Free Metadata:** Vibe request attribution uses `execFileSync("/usr/bin/sw_vers", ["-productVersion"], { env: {} })` rather than shell `execSync`, and validates tenant IDs against `/^[A-Za-z0-9._-]{1,128}$/`.
 
+### 5. Decision Router, Apple Foundation Bridge & Generic Connectors
+- **Classifier SSRF Guard (`decision-router/config.ts`, `classifier.ts`):** `PI_DECISION_ROUTER_URL` and classifier endpoints are validated via `safeClassifierUrl()` (HTTPS or loopback only; link-local/cloud metadata hosts rejected). Config and auth store reads are size-capped (1–2 MiB).
+- **Verified Swift Bridge (`apple-foundation/provider.ts`):** Compiles exclusively with `/usr/bin/swiftc` (never ambient `SWIFTC` or `PATH`), verifies a content-addressed SHA-256 sidecar with `0o500` permissions before executing the cached binary, and spawns the bridge with an empty environment (`env: {}`).
+- **Generic OIDC & Loopback Discovery (`shared/oidc.ts`, `shared/local-discovery.ts`):** OIDC discovery enforces exact HTTPS issuer-origin pinning and rejects encoded traversal; local server discovery strictly probes `http://127.0.0.1:<port>` with zero credentials and `redirect: "error"`.
+- **Spettro Origin Pinning (`spettro/provider.ts`):** Browser login URLs are pinned to `spettro.app` (or the configured `SPETTRO_API_URL` host).
+
 ### 4. Local Execution & Credential Persistence
 - **OS Permissions:** Pi extensions and the compiled Apple Foundation Models Swift bridge (`~/.cache/pi-integrations/apple-foundation/apple-fm-bridge-v2`) run with the user's operating-system permissions.
 - **Plaintext Storage:** Pi stores credentials in `~/.pi/agent/auth.json`. Running `/logout` removes the local entry from Pi but does not prove server-side token revocation; revoke exposed tokens in your provider's account settings.

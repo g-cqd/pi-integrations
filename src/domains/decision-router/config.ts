@@ -13,10 +13,28 @@
  * and `estimatedLatencyMs` (time-to-first-useful-turn in milliseconds) grounded
  * in the latest 2026-10-17 benchmarks and pricing data.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { safeBaseUrl } from "../../shared/index.ts";
+
+const MAX_CONFIG_BYTES = 1024 * 1024;
+
+/** Validate a classifier URL against SSRF / plaintext exfiltration (HTTPS or loopback only). */
+export function safeClassifierUrl(value: string): string | undefined {
+	try {
+		const url = new URL(safeBaseUrl(value));
+		// Reject link-local / cloud metadata hosts even over HTTPS.
+		const host = url.hostname.toLowerCase();
+		if (host === "169.254.169.254" || host === "[fd00:ec2::254]" || host === "metadata.google.internal") {
+			return undefined;
+		}
+		return url.toString();
+	} catch {
+		return undefined;
+	}
+}
 
 export type DecisionTier = "lowest" | "medium" | "highest";
 export type TaskProfile = "quick_edit" | "code_implementation" | "deep_architecture";
@@ -453,11 +471,18 @@ function sanitizeCandidate(raw: unknown): CandidateSpec | undefined {
 export function loadRouterConfig(
 	env: Record<string, string | undefined> = process.env,
 	readFile: (path: string) => string | undefined = (p) => {
-		try { return readFileSync(p, "utf8"); } catch { return undefined; }
+		try {
+			const info = statSync(p);
+			if (!info.isFile() || info.size > MAX_CONFIG_BYTES) return undefined;
+			return readFileSync(p, "utf8");
+		} catch {
+			return undefined;
+		}
 	},
 ): DecisionRouterConfig {
 	const configPath = expandHome(env[CONFIG_ENV]?.trim() || DEFAULT_CONFIG_PATH);
-	const localUrl = env[LOCAL_SYSTEMONE_URL_ENV]?.trim() || DEFAULT_LOCAL_SYSTEMONE_URL;
+	const rawLocalUrl = env[LOCAL_SYSTEMONE_URL_ENV]?.trim();
+	const localUrl = rawLocalUrl ? safeClassifierUrl(rawLocalUrl) : DEFAULT_LOCAL_SYSTEMONE_URL;
 	const base: DecisionRouterConfig = {
 		...DEFAULT_ROUTER_CONFIG,
 		classifiers: DEFAULT_ROUTER_CONFIG.classifiers.map((c, idx) =>

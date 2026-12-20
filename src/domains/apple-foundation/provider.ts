@@ -25,7 +25,8 @@
  *     any declared tool with structured JSON arguments or reply directly.
  */
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir, release } from "node:os";
 import { join } from "node:path";
 import {
@@ -268,14 +269,21 @@ struct Main {
 `;
 
 const DEFAULT_CACHE_DIR = join(homedir(), ".cache", "pi-integrations", "apple-foundation");
+const TRUSTED_SWIFTC = "/usr/bin/swiftc";
 
-const BINARY_PATH_NAME = "apple-fm-bridge-v2";
+function sha256File(path: string): string {
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
 
-function findSwiftc(env: Record<string, string | undefined> = process.env): string {
-	for (const candidate of [env.SWIFTC, "/usr/bin/swiftc", "/opt/homebrew/bin/swiftc"]) {
-		if (candidate && existsSync(candidate)) return candidate;
+/**
+ * Only trust Apple's system `/usr/bin/swiftc` (never ambient `SWIFTC` or `PATH`
+ * shims that could hijack compilation).
+ */
+function findSwiftc(): string {
+	if (!existsSync(TRUSTED_SWIFTC)) {
+		throw new Error(`Trusted Swift compiler not found at ${TRUSTED_SWIFTC}.`);
 	}
-	return "swiftc";
+	return TRUSTED_SWIFTC;
 }
 
 /** Whether the host OS is macOS 26+ (Darwin kernel version >= 25) on Apple Silicon. */
@@ -285,28 +293,39 @@ export function isSupportedAppleHost(platform: string = process.platform, arch: 
 	return Number.isFinite(major) && major >= 25;
 }
 
-/** Compile the Swift helper once and cache the Mach-O binary under `cacheDir`. */
+/**
+ * Compile the Swift helper once and cache the Mach-O binary under `cacheDir`
+ * with a verified SHA-256 sidecar and `0o500` permissions so a tampered cached
+ * binary can never be executed silently. Compiles with a clean minimal env.
+ */
 export async function ensureSwiftBridgeBinary(
-	env: Record<string, string | undefined> = process.env,
+	_env: Record<string, string | undefined> = process.env,
 	cacheDir: string = DEFAULT_CACHE_DIR,
 ): Promise<string> {
-	const sourcePath = join(cacheDir, "bridge.swift");
-	const binaryPath = join(cacheDir, BINARY_PATH_NAME);
+	const sourceHash = createHash("sha256").update(SWIFT_BRIDGE_SOURCE).digest("hex").slice(0, 16);
+	const sourcePath = join(cacheDir, `bridge-${sourceHash}.swift`);
+	const binaryPath = join(cacheDir, `apple-fm-bridge-${sourceHash}`);
+	const digestPath = `${binaryPath}.sha256`;
 	try {
+		const binInfo = statSync(binaryPath);
 		if (
-			statSync(binaryPath).isFile() &&
+			binInfo.isFile() &&
 			existsSync(sourcePath) &&
-			readFileSync(sourcePath, "utf8") === SWIFT_BRIDGE_SOURCE
+			existsSync(digestPath) &&
+			readFileSync(sourcePath, "utf8") === SWIFT_BRIDGE_SOURCE &&
+			readFileSync(digestPath, "utf8").trim() === sha256File(binaryPath)
 		) {
 			return binaryPath;
 		}
 	} catch { /* compile below */ }
 	mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
 	writeFileSync(sourcePath, SWIFT_BRIDGE_SOURCE, { mode: 0o600 });
-	const swiftc = findSwiftc(env);
+	const tmpBinary = `${binaryPath}.${process.pid}.tmp`;
+	const swiftc = findSwiftc();
 	await new Promise<void>((resolve, reject) => {
-		const proc = spawn(swiftc, ["-O", "-parse-as-library", sourcePath, "-o", binaryPath], {
+		const proc = spawn(swiftc, ["-O", "-parse-as-library", sourcePath, "-o", tmpBinary], {
 			stdio: ["ignore", "pipe", "pipe"],
+			env: { PATH: "/usr/bin:/bin", HOME: homedir() },
 		});
 		let stderr = "";
 		proc.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
@@ -316,6 +335,10 @@ export async function ensureSwiftBridgeBinary(
 			else reject(new Error(`Failed to compile Apple Foundation Models bridge (exit ${code}): ${stderr.slice(0, 300)}`));
 		});
 	});
+	chmodSync(tmpBinary, 0o500);
+	const digest = sha256File(tmpBinary);
+	renameSync(tmpBinary, binaryPath);
+	writeFileSync(digestPath, `${digest}\n`, { mode: 0o600 });
 	return binaryPath;
 }
 
@@ -323,7 +346,8 @@ export const defaultBridgeRunner: BridgeRunner = async function* (request, signa
 	signal?.throwIfAborted();
 	const binary = await ensureSwiftBridgeBinary();
 	signal?.throwIfAborted();
-	const proc = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"] });
+	// Execute the on-device bridge with an empty environment so ambient API keys never cross into the child process.
+	const proc = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"], env: {} });
 	const onAbort = () => { proc.kill("SIGTERM"); };
 	signal?.addEventListener("abort", onAbort, { once: true });
 	proc.stdin.write(JSON.stringify(request));

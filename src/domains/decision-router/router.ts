@@ -22,6 +22,9 @@ import type {
 import type { FetchImplementation } from "../../shared/index.ts";
 import { classifyPrompt, resolveRequestedMode, selectBestCandidate, type ModelLookup } from "./classifier.ts";
 import { loadRouterConfig, type DecisionRouterConfig, type DecisionTier, type TaskProfile } from "./config.ts";
+import { createClaudeVersions } from "../claude/versions.ts";
+import { createCodexVersions } from "../codex/versions.ts";
+import { createAgyVersions } from "../agy/versions.ts";
 import { createQuotaTracker, type ReadAuthStore } from "./quota.ts";
 
 export const ROUTER_PROVIDER_ID = "decision-router";
@@ -98,6 +101,12 @@ export function createDecisionVirtualModels(deps: DecisionRouterDependencies = {
 		fetchImpl: deps.fetchImpl,
 		readAuthStore: deps.readAuthStore,
 		now: deps.now,
+		env: deps.env,
+		...(deps.fetchImpl ? {} : {
+			claudeVersions: createClaudeVersions({ env: deps.env }),
+			codexVersions: createCodexVersions({ env: deps.env }),
+			agyVersions: createAgyVersions({ env: deps.env }),
+		}),
 	});
 
 	function buildRoute(forcedMode?: DecisionTier | "auto") {

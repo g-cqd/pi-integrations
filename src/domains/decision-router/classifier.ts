@@ -20,9 +20,7 @@
  */
 import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { requestText, type FetchImplementation } from "../../shared/index.ts";
-import type {
-	CandidateSpec, ClassifierEndpointSpec, DecisionRouterConfig, DecisionTier, TaskProfile,
-} from "./config.ts";
+import { safeClassifierUrl, type CandidateSpec, type ClassifierEndpointSpec, type DecisionRouterConfig, type DecisionTier, type TaskProfile } from "./config.ts";
 import type { ProviderQuotaSnapshot } from "./quota.ts";
 
 export interface PromptClassification {
@@ -163,9 +161,11 @@ async function classifyViaSystemOneHttp(
 	signal?: AbortSignal,
 ): Promise<PromptClassification | undefined> {
 	if (!spec.url) return undefined;
+	const safeUrl = safeClassifierUrl(spec.url);
+	if (!safeUrl) return undefined;
 	const timeout = AbortSignal.timeout(spec.timeoutMs ?? 1500);
 	const reqSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-	const { response, text } = await requestText(spec.url, {
+	const { response, text } = await requestText(safeUrl, {
 		method: "POST",
 		headers: { "Content-Type": "application/json", Accept: "application/json" },
 		body: JSON.stringify({

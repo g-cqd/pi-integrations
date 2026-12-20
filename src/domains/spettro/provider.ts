@@ -18,6 +18,16 @@ const placeholderModel: ProviderModelConfig = {
 	input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 	contextWindow: 128000, maxTokens: 8192, compat: { supportsDeveloperRole: false },
 };
+/** Restrict Spettro's browser approval link to spettro.app (or the configured base host). */
+function spettroBrowserUrl(value: unknown, base: string): string {
+	const url = new URL(browserUrl(value));
+	const baseHost = new URL(base).hostname.toLowerCase();
+	const host = url.hostname.toLowerCase();
+	const allowed = host === "spettro.app" || host.endsWith(".spettro.app") || host === baseHost;
+	if (!allowed) throw new Error("Untrusted Spettro browser login host.");
+	return url.toString();
+}
+
 interface Dependencies extends HttpOptions {
 	streamSimple: NonNullable<ProviderConfig["streamSimple"]>;
 	env?: Record<string, string | undefined>;
@@ -51,7 +61,7 @@ export function createSpettroProvider(deps: Dependencies): ProviderConfig {
 					method: "POST", headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({ session_id: sessionId }),
 				}, signal));
-				callbacks.onAuth({ url: browserUrl(initiated.browser_url), instructions: "Sign in to Spettro in your browser; Pi will poll this session." });
+				callbacks.onAuth({ url: spettroBrowserUrl(initiated.browser_url, base), instructions: "Sign in to Spettro in your browser; Pi will poll this session." });
 				const key = await pollUntil<string>({
 					deadline, intervalMs: 2000, delayFirst: true, signal, now, sleep,
 					onPending: () => callbacks.onProgress?.("Waiting for Spettro sign-in…"),

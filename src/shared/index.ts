@@ -7,3 +7,5 @@ export * from "./jwt.ts";
 export * from "./loopback.ts";
 export * from "./sse.ts";
 export * from "./remote-version.ts";
+export * from "./oidc.ts";
+export * from "./local-discovery.ts";

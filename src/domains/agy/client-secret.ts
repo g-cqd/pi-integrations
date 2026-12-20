@@ -17,7 +17,7 @@
  * shipped binary is known to contain a decoy `GOCSPX-` string that Google
  * rejects, so candidate order is never a signal.
  */
-import { statSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -182,18 +182,49 @@ export function locateAgyBinary(
 /** Reads the binary. Injectable so tests never read a real 185 MB file. */
 export type ReadAgyBinary = (path: string) => Uint8Array;
 
-export const readAgyBinarySync: ReadAgyBinary = (path) => new Uint8Array(readFileSync(path));
+const MAX_BINARY_BYTES = 512 * 1024 * 1024;
+const SCAN_CHUNK_BYTES = 1024 * 1024;
+const SCAN_OVERLAP_BYTES = SECRET_PREFIX.length + BODY_LENGTHS.max;
+
+/** Streams a binary file in 1 MiB overlapping chunks so fallback discovery never spikes RSS. */
+export function scanBinaryFileCandidates(path: string): string[] {
+	const info = statSync(path);
+	if (!info.isFile() || info.size <= 0 || info.size > MAX_BINARY_BYTES) return [];
+	const fd = openSync(path, "r");
+	const seen = new Set<string>();
+	const candidates: string[] = [];
+	const buf = new Uint8Array(SCAN_CHUNK_BYTES + SCAN_OVERLAP_BYTES);
+	let carry = 0;
+	try {
+		while (true) {
+			const n = readSync(fd, buf, carry, SCAN_CHUNK_BYTES, null);
+			if (n <= 0) break;
+			const total = carry + n;
+			for (const c of findCandidates(buf.subarray(0, total))) {
+				if (!seen.has(c)) {
+					seen.add(c);
+					candidates.push(c);
+				}
+			}
+			carry = Math.min(SCAN_OVERLAP_BYTES, total);
+			buf.copyWithin(0, total - carry, total);
+		}
+	} finally {
+		closeSync(fd);
+	}
+	return candidates;
+}
 
 /** Every well-formed secret candidate in the installed binary, or [] when absent. */
 export function extractBinaryCandidates(
 	env: Record<string, string | undefined> = process.env,
-	read: ReadAgyBinary = readAgyBinarySync,
+	read?: ReadAgyBinary,
 	locate: (env: Record<string, string | undefined>) => string | undefined = (e) => locateAgyBinary(e),
 ): string[] {
 	const path = locate(env);
 	if (!path) return [];
 	try {
-		return findCandidates(read(path));
+		return read ? findCandidates(read(path)) : scanBinaryFileCandidates(path);
 	} catch {
 		return []; // unreadable or not a file: same as absent
 	}
