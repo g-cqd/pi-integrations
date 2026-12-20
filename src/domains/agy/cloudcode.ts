@@ -1,48 +1,42 @@
 /**
- * Cloud Code (`cloudcode-pa`) client for Antigravity: account/project discovery
- * and the live model catalog.
+ * Cloud Code (`cloudcode-pa`) client for Antigravity: account/project discovery,
+ * trajectory ACL registration, and the live model catalog.
  *
- * Request and response shapes come from the protobuf descriptors embedded in the
- * shipped `agy` binary (v1internal LoadCodeAssist and FetchAvailableModels), and
- * the endpoint paths from the CLI's own request log. The client identity the
- * backend enforces is verified live (2026-10-17): it gates on the User-Agent
- * naming the Antigravity client, not on the metadata fields, so USER_AGENT leads
- * with `antigravity-<version>`; see USER_AGENT and docs/domains/agy.md. Failures
- * are reported with a credential-safe description (see describeFailure).
+ * Aligned with live `agy 1.5.26` captures (see Ask's `AgyCloud.swift` and
+ * `AgyCloudClient.swift`): `antigravity/cli/<version> (aidev_client; os_type=...;
+ * arch=...; cl=1038183979; auth_method=consumer)` User-Agent, `Accept-Encoding: gzip`,
+ * no `Accept` header, and optional one-shot `/v1internal:writeTrajectoryAcls`.
  */
 import { record, requestText, safeBaseUrl, type HttpOptions } from "../../shared/index.ts";
+import { GO_CLIENT_USER_AGENT, KNOWN_AGY_CHANGELIST, KNOWN_AGY_VERSION } from "./versions.ts";
 
 /** What the shipped CLI actually calls (observed in its request log). */
 export const DEFAULT_BASE_URL = "https://daily-cloudcode-pa.googleapis.com";
 /** The production host constant also present in the binary. Select it with AGY_API_URL. */
 export const PRODUCTION_BASE_URL = "https://cloudcode-pa.googleapis.com";
 export const PLUGIN_VERSION = "0.1.0";
-/**
- * The Antigravity client version this domain presents. Must appear as
- * `antigravity/cli/<version>` in the User-Agent (see USER_AGENT), because the
- * backend gates on that prefix — established by live bisection on 2026-10-17:
- *
- *   - `loadCodeAssist` grants the consumer project to any UA containing
- *     "antigravity"; `antigravity-1.4.0 …` was enough.
- *   - `fetchAvailableModels` gates its CONTENT on the prefix
- *     `antigravity/cli/`: the same token receives the full 29-model catalog
- *     (including gemini-4-argon and the expanded tiered ids) with
- *     `antigravity/cli/1.4.0 …`, and a reduced 23-model catalog without it.
- *   - `streamGenerateContent` gates model routing on the same prefix:
- *     `gemini-4-argon-medium` and the expanded tiered ids answer 404 without it
- *     and 200 with it, from the same token, same envelope otherwise.
- *
- * The exact version number is not validated (`antigravity/cli/9.9.9` passes),
- * and this package's own identity may follow in the same header, so it does —
- * requests stay attributable. This is a first-party identity claim required to
- * use the account's own catalog; see docs/domains/agy.md#terms.
- */
-export const CLIENT_VERSION = "1.4.0";
-/**
- * Leads with `antigravity/cli/<version>` (the prefix the backend gates on) and
- * keeps this package's identity after it.
- */
-export const USER_AGENT = `antigravity/cli/${CLIENT_VERSION} pi-integrations/${PLUGIN_VERSION} (agy-subscription)`;
+export const CLIENT_VERSION = KNOWN_AGY_VERSION;
+export const CLIENT_CHANGELIST = KNOWN_AGY_CHANGELIST;
+export { GO_CLIENT_USER_AGENT };
+
+function wireOsType(platform: string = process.platform): string {
+	return ({ darwin: "darwin", linux: "linux", win32: "windows" } as Record<string, string>)[platform] ?? "darwin";
+}
+
+function wireArch(arch: string = process.arch): string {
+	return ({ arm64: "arm64", x64: "amd64" } as Record<string, string>)[arch] ?? "arm64";
+}
+
+/** Build the exact Cloud Code User-Agent header observed from `agy 1.5.26`. */
+export function agyUserAgent(
+	version: string = CLIENT_VERSION,
+	platform: string = process.platform,
+	arch: string = process.arch,
+): string {
+	return `antigravity/cli/${version} (aidev_client; os_type=${wireOsType(platform)}; arch=${wireArch(arch)}; cl=${CLIENT_CHANGELIST}; auth_method=consumer)`;
+}
+
+export const USER_AGENT = agyUserAgent(CLIENT_VERSION);
 
 export function resolveBaseUrl(env: Record<string, string | undefined> = process.env): string {
 	return safeBaseUrl(env.AGY_API_URL?.trim() || DEFAULT_BASE_URL);
@@ -58,15 +52,15 @@ export function platformName(platform: string = process.platform, arch: string =
 }
 
 export function clientMetadata() {
-	return { ideType: "ANTIGRAVITY", ideVersion: PLUGIN_VERSION, pluginVersion: PLUGIN_VERSION, platform: platformName(), ideName: "pi" };
+	return { ideType: "ANTIGRAVITY" };
 }
 
-export function requestHeaders(accessToken: string): Record<string, string> {
+export function requestHeaders(accessToken: string, version: string = CLIENT_VERSION): Record<string, string> {
 	return {
+		"User-Agent": agyUserAgent(version),
 		Authorization: `Bearer ${accessToken}`,
 		"Content-Type": "application/json",
-		Accept: "application/json",
-		"User-Agent": USER_AGENT,
+		"Accept-Encoding": "gzip",
 	};
 }
 
@@ -113,16 +107,22 @@ export function describeFailure(what: string, status: number, headers: Headers |
 	return lines.join("\n");
 }
 
-async function post(url: string, body: unknown, accessToken: string, what: string, opts: HttpOptions): Promise<unknown> {
+async function post(
+	url: string,
+	body: unknown,
+	accessToken: string,
+	what: string,
+	opts: HttpOptions & { version?: string },
+): Promise<unknown> {
 	const { response, text } = await requestText(url, {
-		method: "POST", headers: requestHeaders(accessToken), body: JSON.stringify(body),
+		method: "POST", headers: requestHeaders(accessToken, opts.version), body: JSON.stringify(body),
 	}, opts);
 	if (!response.ok) throw new Error(describeFailure(what, response.status, response.headers, text));
 	try { return JSON.parse(text); } catch { throw new Error(`${what} returned an invalid response.`); }
 }
 
 // ---------------------------------------------------------------------------
-// loadCodeAssist
+// loadCodeAssist & writeTrajectoryAcls
 // ---------------------------------------------------------------------------
 
 export interface CodeAssistAccount { projectId: string; tierId?: string; tierName?: string }
@@ -133,9 +133,12 @@ const TIER_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const REASON_RE = /^[A-Z_]{3,64}$/;
 
 /** Resolve the Cloud Code project (and tier) inference requests must carry. */
-export async function loadCodeAssist(accessToken: string, opts: HttpOptions & { baseUrl: string }): Promise<CodeAssistAccount> {
+export async function loadCodeAssist(
+	accessToken: string,
+	opts: HttpOptions & { baseUrl: string; version?: string },
+): Promise<CodeAssistAccount> {
 	const json = record(await post(`${opts.baseUrl}/v1internal:loadCodeAssist`,
-		{ metadata: clientMetadata(), mode: "FULL_ELIGIBILITY_CHECK" }, accessToken, "Antigravity account lookup", opts));
+		{ metadata: clientMetadata() }, accessToken, "Antigravity account lookup", opts));
 	const rawProject = json.cloudaicompanionProject;
 	const projectId = typeof rawProject === "string" ? rawProject
 		: rawProject && typeof rawProject === "object" ? (rawProject as Record<string, unknown>).id : undefined;
@@ -152,6 +155,25 @@ export async function loadCodeAssist(accessToken: string, opts: HttpOptions & { 
 			" Finish onboarding once in the `agy` CLI with this account, then run /login again.");
 	}
 	return { projectId, ...(tierId ? { tierId } : {}), ...(tierName ? { tierName } : {}) };
+}
+
+/** Best-effort one-shot trajectory ACL registration before the first agent turn, matching `agy 1.5.26`. */
+export async function writeTrajectoryAcls(
+	accessToken: string,
+	trajectoryId: string,
+	opts: HttpOptions & { baseUrl: string; version?: string; timeoutMs?: number },
+): Promise<void> {
+	const timeout = AbortSignal.timeout(opts.timeoutMs ?? 2000);
+	const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+	try {
+		await requestText(`${opts.baseUrl}/v1internal:writeTrajectoryAcls`, {
+			method: "POST",
+			headers: requestHeaders(accessToken, opts.version),
+			body: JSON.stringify({ trajectoryId }),
+		}, { fetchImpl: opts.fetchImpl, signal });
+	} catch {
+		// Best-effort bounded call; never stalls or blocks inference.
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -175,21 +197,10 @@ export interface AvailableModels { models: AvailableModel[]; defaultModelId?: st
 const MODEL_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const positiveInt = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
 
-/**
- * The live agent-model catalog. Ids come from the server's agent model groups
- * (the "Recommended" set, what `agy models` lists first), followed by the
- * tiered models the server names in `tieredModelIds`, offered under their BASE
- * ids. Limits are taken as reported; nothing is guessed.
- *
- * The base-id choice is measured, not stylistic: `gemini-3.8-flash-tiered`
- * answers 200 to this package's envelope verbatim, while the CLI's expanded
- * display ids (`gemini-3.8-flash-medium`) answer 404 for any client but the
- * registered CLI, even with the CLI's own labels and sessionId reproduced
- * (bisected live 2026-10-17). The expanded ids are the CLI's presentation of
- * one tiered model at different thinking budgets; the backend accepts the base
- * id and a `thinkingConfig.thinkingBudget`, so that is what this domain offers.
- */
-export async function fetchAvailableModels(accessToken: string, opts: HttpOptions & { baseUrl: string; projectId: string }): Promise<AvailableModels> {
+export async function fetchAvailableModels(
+	accessToken: string,
+	opts: HttpOptions & { baseUrl: string; projectId: string; version?: string },
+): Promise<AvailableModels> {
 	const json = record(await post(`${opts.baseUrl}/v1internal:fetchAvailableModels`,
 		{ project: opts.projectId }, accessToken, "Antigravity model list", opts));
 	const map = json.models && typeof json.models === "object" && !Array.isArray(json.models) ? json.models as Record<string, unknown> : undefined;
@@ -203,9 +214,6 @@ export async function fetchAvailableModels(accessToken: string, opts: HttpOption
 			}
 		}
 	}
-	// The server names tiered models in a map of tier -> [ids]. They are real,
-	// usable ids that the Recommended groups omit, so they are appended after
-	// the grouped set rather than dropped.
 	const tiered = new Set<string>();
 	const tieredIds = json.tieredModelIds;
 	if (tieredIds && typeof tieredIds === "object" && !Array.isArray(tieredIds)) {
@@ -239,4 +247,3 @@ export async function fetchAvailableModels(accessToken: string, opts: HttpOption
 	const defaultId = json.defaultAgentModelId;
 	return { models, ...(typeof defaultId === "string" && MODEL_ID_RE.test(defaultId) ? { defaultModelId: defaultId } : {}) };
 }
-

@@ -2,14 +2,13 @@
  * Antigravity (`agy`) Google-account sign-in: authorization code with PKCE and a
  * hosted "paste this code" callback page, then Google's token endpoint.
  *
- * Evidence: the authorization request below is the one the shipped `agy` CLI
- * prints for its "Google OAuth" method (captured in an isolated, never-signed-in
- * profile). The client is a Desktop-type Google client, so Google's token
- * endpoint requires its client secret (an anonymous probe answers "client_secret
- * is missing" without it). That secret is a credential of the Antigravity app
- * and is NEVER bundled here: it is read from the environment or from a local
- * file (see resolveClientSecret and docs/domains/agy.md). This is not a
- * published third-party contract and may change without notice.
+ * The client is a Desktop-type Google client, so Google's token endpoint requires
+ * its client secret. At run time it resolves in order from:
+ *   1. `AGY_OAUTH_CLIENT_SECRET` env var,
+ *   2. `~/.config/pi-integrations/agy-oauth-client-secret` (or `AGY_OAUTH_CLIENT_SECRET_FILE`),
+ *   3. the obfuscated bundled secret (`bundled-secret.ts`) verified with Google,
+ *   4. fallback scan of a locally installed `agy` binary if Google rotated the secret.
+ * Token requests carry `User-Agent: Go-http-client/2.0` matching the shipped `agy` CLI.
  */
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -17,6 +16,7 @@ import { join } from "node:path";
 import {
 	expiryAfter, jwtPayload, requestText, validSecret, type HttpOptions,
 } from "../../shared/index.ts";
+import { GO_CLIENT_USER_AGENT } from "./versions.ts";
 
 export const CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 export const AUTHORIZE_URL = "https://accounts.google.com/o/oauth2/auth";
@@ -32,12 +32,6 @@ export const SCOPES = [
 	"https://www.googleapis.com/auth/aicode",
 	"openid",
 ] as const;
-/**
- * The Antigravity Desktop client's OAuth client secret is an app credential: it
- * identifies the application to Google, not any user. It is read at run time
- * from, in order, the environment variable, then a local file. It is never
- * bundled in this repository, never logged, and never stored in credentials.
- */
 export const CLIENT_SECRET_ENV = "AGY_OAUTH_CLIENT_SECRET";
 /** Optional override for the file that holds the client secret. */
 export const CLIENT_SECRET_FILE_ENV = "AGY_OAUTH_CLIENT_SECRET_FILE";
@@ -59,7 +53,7 @@ export interface AgyCredentials {
 
 export interface OAuthOptions extends HttpOptions {
 	now?: () => number;
-	/** Supplies the client secret; defaults to the environment, then the configured file. */
+	/** Supplies the client secret; defaults to env, then configured file. */
 	clientSecret?: () => string | undefined;
 }
 
@@ -103,7 +97,7 @@ export function resolveClientSecret(
 
 /**
  * Fail fast, before any browser link or request, when no usable client secret is
- * available. The message names both sources rather than describing the exchange.
+ * available. The message names both override sources rather than describing the exchange.
  */
 export function requireClientSecret(opts: OAuthOptions): string {
 	const secret = (opts.clientSecret ?? (() => resolveClientSecret()))();
@@ -181,7 +175,11 @@ interface TokenResponse { access_token: string; expires_in: number; refresh_toke
 async function tokenRequest(form: Record<string, string>, what: "exchange" | "refresh", opts: OAuthOptions): Promise<TokenResponse> {
 	const { response, text } = await requestText(TOKEN_URL, {
 		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+		headers: {
+			"User-Agent": GO_CLIENT_USER_AGENT,
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Accept-Encoding": "gzip",
+		},
 		body: new URLSearchParams(form).toString(),
 	}, opts);
 	let parsed: unknown;

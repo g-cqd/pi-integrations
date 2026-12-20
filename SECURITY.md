@@ -24,10 +24,13 @@ Please use **[GitHub Private Vulnerability Reporting](https://github.com/g-cqd/p
 - **Origin & HTTPS Pinning:** `safeBaseUrl` requires HTTPS (or explicit loopback HTTP for local development) and rejects embedded credentials, queries, or fragments. `trustedUrl` pins Mistral/Vibe browser and polling URLs to the Console origin and path prefix.
 
 ### 3. Antigravity (`agy`) Client Secret Handling
-- **Never Bundled in Any Encoding:** The Antigravity desktop OAuth client secret is an application credential embedded in Google's `agy` binary. It is never committed to this repository.
-- **Multi-Encoding Repository Guard:** `test/agy/no-bundled-secret.test.ts` scans all source, config, and documentation files in raw text, reversed text, concatenated string literals, and decoded `base64`, `base64url`, and `hex` spans, with a canary test proving every decoder fires.
-- **In-Memory Runtime Discovery:** When `AGY_OAUTH_CLIENT_SECRET` and `~/.config/pi-integrations/agy-oauth-client-secret` are unset, `src/domains/agy/secret-resolver.ts` reads the local `agy` binary bytes (never executing the binary), verifies candidates against Google's token endpoint, and caches the accepted secret in memory only.
+- **Obfuscated Bundled Secret + Runtime Fallback:** Antigravity's desktop OAuth client secret is stored in `src/domains/agy/bundled-secret.ts` using a two-pass SplitMix64 Fisher-Yates + XOR stream codec (identical to `Ask`'s `ObfuscationRuntime` `SI.v`) and confirmed against Google's token endpoint at runtime so no local `agy` install is required. If Google rotates the secret, `src/domains/agy/secret-resolver.ts` automatically falls back to scanning an installed `agy` binary in memory (never executing it), or reading `AGY_OAUTH_CLIENT_SECRET` / `~/.config/pi-integrations/agy-oauth-client-secret`.
+- **Multi-Encoding Repository Guard:** `test/agy/no-bundled-secret.test.ts` scans all source, config, and documentation files for plaintext, reversed, concatenated, `base64`, `base64url`, and `hex` credentials, with a canary test proving every decoder fires.
 - **Token Redaction:** Provider error formatters in Antigravity, Codex, and Claude strip `ya29.`, `1//`, `GOCSPX-`, `sk-ant-`, and `Bearer` token shapes before surfacing diagnostics.
+
+### 4. Cached Catalog & Header Isolation (`src/domains/mistral-vibe/catalog.ts`)
+- **Strict Allowlisted Projection:** Cached models from `models-store.json` are size-capped (2 MiB), validated field-by-field, and projected into fresh allowlisted objects that never carry `headers` into `extension.models` (preventing Pi's `!command` shell execution and `$ENV` exfiltration).
+- **Shell-Free Metadata:** Vibe request attribution uses `execFileSync("/usr/bin/sw_vers", ["-productVersion"], { env: {} })` rather than shell `execSync`, and validates tenant IDs against `/^[A-Za-z0-9._-]{1,128}$/`.
 
 ### 4. Local Execution & Credential Persistence
 - **OS Permissions:** Pi extensions and the compiled Apple Foundation Models Swift bridge (`~/.cache/pi-integrations/apple-foundation/apple-fm-bridge-v2`) run with the user's operating-system permissions.

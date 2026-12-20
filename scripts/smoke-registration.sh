@@ -23,7 +23,8 @@ cred() { printf '"%s": {"type": "oauth", "access": "ci-synthetic", "refresh": "c
   cred codex-subscription; echo ","
   cred agy-subscription ', "projectId": "ci-synthetic-project"'; echo ","
   cred spettro; echo ","
-  cred mistral-vibe; echo ","
+  cred mistral; echo ","
+  cred mistral-vibe ', "env": {"VIBE_ORG_ID": "ci-org", "VIBE_WORKSPACE_ID": "ci-ws"}'; echo ","
   cred copilot-vscode; echo ","
   cred apple-foundation
   echo "}"
@@ -44,4 +45,4 @@ grep -qE "^apple-foundation[[:space:]]+apple-foundation-local"   "$OUT" || fail 
 grep -qE "^decision-router[[:space:]]+router[[:space:]]"         "$OUT" || fail "decision-router/router missing"
 grep -qE "^decision-router[[:space:]]+auto[[:space:]]"           "$OUT" || fail "decision-router/auto missing"
 [ "$(grep -cE '^mistral-vibe[[:space:]]' "$OUT")" -gt 1 ]         || fail "mistral-vibe must list the whole catalog, not one model"
-echo "OK: eight domains registered ($(grep -cE '^(claude|codex|agy)-subscription[[:space:]]' "$OUT") subscription models, placeholders for agy/spettro/copilot, the Mistral catalog, Apple Foundation Models, and Decision Router virtual models)"
+echo "OK: nine domains registered ($(grep -cE '^(claude|codex|agy)-subscription[[:space:]]' "$OUT") subscription models, placeholders for agy/spettro/copilot, the Mistral & Mistral Vibe catalogs, Apple Foundation Models, and Decision Router virtual models)"

@@ -20,7 +20,7 @@ export const TOKEN_URL = `${AUTH_BASE_URL}/oauth/token`;
 export const CALLBACK_PORT = 1455;
 export const CALLBACK_PATH = "/auth/callback";
 export const REDIRECT_URI = `http://localhost:${CALLBACK_PORT}${CALLBACK_PATH}`;
-export const SCOPE = "openid profile email offline_access";
+export const SCOPE = "openid profile email offline_access api.connectors.read api.connectors.invoke";
 export const DEVICE_USER_CODE_URL = `${AUTH_BASE_URL}/api/accounts/deviceauth/usercode`;
 export const DEVICE_TOKEN_URL = `${AUTH_BASE_URL}/api/accounts/deviceauth/token`;
 export const DEVICE_VERIFICATION_URI = `${AUTH_BASE_URL}/codex/device`;
@@ -28,8 +28,8 @@ export const DEVICE_REDIRECT_URI = `${AUTH_BASE_URL}/deviceauth/callback`;
 export const DEVICE_CODE_TIMEOUT_MS = 15 * 60 * 1000;
 /** Claim holding the ChatGPT account id inside the access token. */
 export const JWT_CLAIM = "https://api.openai.com/auth";
-/** Identifies this client to the authorization server. Pi's own Codex login sends "pi". */
-export const ORIGINATOR = "pi";
+/** Identifies this client to the authorization server, aligned with `codex-cli 0.174.0`. */
+export const ORIGINATOR = "codex_cli_rs";
 
 /** Credentials Pi stores. `accountId` is informational; the streamer re-reads it from the token. */
 export interface CodexCredentials {

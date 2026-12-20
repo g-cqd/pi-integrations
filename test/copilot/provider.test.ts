@@ -149,7 +149,12 @@ test("streaming unpacks only the Copilot token, pins endpoints, and preserves co
 	const headers = new Headers(options!.headers as HeadersInit);
 	assert.equal(headers.get("x-initiator"), "user");
 	assert.equal(headers.get("openai-intent"), "conversation-agent");
-	assert.equal(headers.get("editor-version"), "vscode/1.115.0");
+	assert.equal(headers.get("x-interaction-type"), "conversation-user");
+	assert.ok(headers.get("x-interaction-id"));
+	assert.equal(headers.get("x-agent-task-id"), headers.get("x-interaction-id"));
+	assert.equal(headers.get("x-github-api-version"), "2026-08-01");
+	assert.equal(headers.get("editor-version"), "vscode/1.149.1");
+	assert.equal(headers.get("editor-plugin-version"), "copilot-chat/0.77.0");
 	assert.equal(headers.get("vscode-machineid"), credential.machineId as string);
 	assert.equal(headers.get("vscode-sessionid"), "synthetic-session");
 	assert.ok(!JSON.stringify(options).includes("synthetic-github"));

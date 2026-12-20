@@ -43,6 +43,7 @@ export interface Credentials {
 
 export type { FetchImplementation, HttpOptions as FetchOptions } from "../../shared/http.ts";
 import { requestText, type HttpOptions as FetchOptions } from "../../shared/http.ts";
+import { CLAUDE_TOKEN_USER_AGENT } from "./versions.ts";
 
 const EXPIRY_SAFETY_MS = 5 * 60 * 1000;
 
@@ -132,7 +133,12 @@ const OAUTH_ERROR_CODES = new Set([
 async function credentialRequest(url: string, body: Record<string, string>, opts: FetchOptions) {
 	return requestText(url, {
 		method: "POST",
-		headers: { "Content-Type": "application/json", Accept: "application/json, text/plain, */*" },
+		headers: {
+			"Content-Type": "application/json",
+			Accept: "application/json, text/plain, */*",
+			"Accept-Encoding": "gzip",
+			"User-Agent": CLAUDE_TOKEN_USER_AGENT,
+		},
 		body: JSON.stringify(body),
 	}, opts);
 }

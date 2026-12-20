@@ -62,8 +62,8 @@ test("the project rides with the token through getApiKey's single string, and ba
 test("the request carries contents, the system prompt, thought parts for reasoning models, and the output limit", () => {
 	const request = buildGeminiRequest(model(), context(), undefined) as any;
 	assert.deepEqual(request.contents, [{ role: "user", parts: [{ text: "synthetic question" }] }]);
-	assert.deepEqual(request.systemInstruction, { parts: [{ text: "Synthetic system prompt" }] });
-	assert.deepEqual(request.generationConfig.thinkingConfig, { includeThoughts: true });
+	assert.deepEqual(request.systemInstruction, { role: "user", parts: [{ text: "Synthetic system prompt" }] });
+	assert.deepEqual(request.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: "LOW" });
 	assert.equal(request.generationConfig.maxOutputTokens, 65_536 - 0 > 0 ? request.generationConfig.maxOutputTokens : 0);
 	assert.ok(request.generationConfig.maxOutputTokens > 0 && request.generationConfig.maxOutputTokens <= 65_536);
 	assert.equal(request.tools, undefined);
@@ -82,14 +82,15 @@ test("an empty system prompt produces no systemInstruction", () => {
 	assert.equal(request.systemInstruction, undefined);
 });
 
-test("tools become functionDeclarations using the JSON-schema field the backend defines", () => {
+test("tools become functionDeclarations using uppercase Gemini OpenAPI parameters schemas", () => {
 	const tool = { name: "get_weather", description: "Get the weather", parameters: Type.Object({ city: Type.String() }) };
 	const request = buildGeminiRequest(model(), context({ tools: [tool] }), undefined) as any;
 	const declaration = request.tools[0].functionDeclarations[0];
 	assert.equal(declaration.name, "get_weather");
 	assert.equal(declaration.description, "Get the weather");
-	assert.ok(declaration.parametersJsonSchema, "parameters_json_schema exists on the backend's FunctionDeclaration");
-	assert.equal(declaration.parametersJsonSchema.properties.city.type, "string");
+	assert.ok(declaration.parameters, "parameters uses uppercase Gemini OpenAPI types matching agy 1.5.26");
+	assert.equal(declaration.parameters.type, "OBJECT");
+	assert.equal(declaration.parameters.properties.city.type, "STRING");
 	assert.ok(request.toolConfig === undefined || request.toolConfig.functionCallingConfig, "a tool choice mode is optional");
 });
 
@@ -139,20 +140,24 @@ test("a real signature from the same model is kept, not replaced by the sentinel
 	assert.equal(request.contents[1].parts[0].thoughtSignature, "AAAA");
 });
 
-test("models that are not Gemini 3 or later never receive the sentinel", () => {
+test("non-Gemini models never receive the sentinel, while Gemini 2.5+ and orchestrator/worker models do", () => {
 	const foreign = assistantCalls("anthropic", "claude-opus-4-8", [{ type: "toolCall", id: "call_1", name: "get_weather", arguments: {} }]);
-	for (const id of ["claude-sonnet-5-5-low", "gemini-2.5-pro", "gpt-oss-120b"]) {
+	for (const id of ["claude-sonnet-5-5-low", "gemini-2.0-flash", "gpt-oss-120b"]) {
 		const request = buildGeminiRequest(model({ id }), context({ messages: callHistory(foreign) }), undefined) as any;
 		assert.equal(request.contents[1].parts[0].thoughtSignature, undefined, id);
 	}
+	for (const id of ["gemini-2.5-pro", "gemini-pro-orchestrator-0", "gemini-flash-worker-0"]) {
+		const request = buildGeminiRequest(model({ id }), context({ messages: callHistory(foreign) }), undefined) as any;
+		assert.equal(request.contents[1].parts[0].thoughtSignature, SENTINEL, id);
+	}
 });
 
-test("the envelope carries exactly the fields the backend defines, with the project and honest identity", () => {
+test("the envelope carries exactly the fields agy 1.5.26 defines", () => {
 	let n = 0;
 	const envelope = buildEnvelope(model(), { contents: [] }, PROJECT, () => `id-${++n}`);
 	assert.deepEqual(envelope, {
-		project: PROJECT, requestId: "pi-id-1", model: "gemini-3.8-flash-low", userAgent: USER_AGENT,
-		requestType: "agent", userPromptId: "id-2", request: { contents: [] },
+		project: PROJECT, requestId: "agent/id-1", model: "gemini-3.8-flash-low", userAgent: "antigravity",
+		requestType: "agent", request: { contents: [] },
 	});
 });
 
@@ -178,7 +183,8 @@ test("a wrapped SSE stream becomes text events with usage and a stop reason, ove
 	assert.equal(r.calls[0].url, `${BASE}/v1internal:streamGenerateContent?alt=sse`);
 	const headers = new Headers(r.calls[0].init.headers);
 	assert.equal(headers.get("authorization"), `Bearer ${TOKEN}`);
-	assert.equal(headers.get("accept"), "text/event-stream");
+	assert.equal(headers.get("accept-encoding"), "gzip");
+	assert.equal(headers.get("accept"), null);
 	assert.equal(r.calls[0].init.redirect, "error");
 	const body = JSON.parse(String(r.calls[0].init.body));
 	assert.equal(body.project, PROJECT);

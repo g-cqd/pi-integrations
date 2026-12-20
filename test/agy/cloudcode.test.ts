@@ -34,16 +34,12 @@ test("platform names map to the ClientMetadata enum, with a safe fallback", () =
 	assert.equal(clientMetadata().ideType, "ANTIGRAVITY");
 });
 
-test("request headers carry the bearer token and an honest user agent", () => {
+test("request headers carry the bearer token and agy 1.5.26 user agent", () => {
 	const headers = requestHeaders(TOKEN);
 	assert.equal(headers.Authorization, `Bearer ${TOKEN}`);
 	assert.equal(headers["User-Agent"], USER_AGENT);
-	// The backend gates on the antigravity/cli/ prefix (verified live, three
-	// endpoints): loadCodeAssist accepts any antigravity UA, but the catalog's
-	// content and the stream's model routing require this exact prefix. Ours
-	// leads with it and keeps this package's identity after.
-	assert.match(USER_AGENT, /^antigravity\/cli\/[0-9.]+ /);
-	assert.match(USER_AGENT, /pi-integrations\//);
+	assert.match(USER_AGENT, /^antigravity\/cli\/[0-9.]+ \(aidev_client; os_type=/);
+	assert.equal(headers["Accept-Encoding"], "gzip");
 });
 
 // ---------------------------------------------------------------------------
@@ -102,7 +98,6 @@ test("account lookup posts the client metadata and returns the project and tier"
 	assert.equal(new Headers(f.calls[0].init.headers).get("authorization"), `Bearer ${TOKEN}`);
 	const body = JSON.parse(String(f.calls[0].init.body));
 	assert.equal(body.metadata.ideType, "ANTIGRAVITY");
-	assert.equal(body.mode, "FULL_ELIGIBILITY_CHECK");
 	assert.ok(!JSON.stringify(body).includes(TOKEN), "the token travels only in the header");
 });
 

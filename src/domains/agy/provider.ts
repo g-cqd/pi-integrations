@@ -7,13 +7,14 @@ import type { OAuthLoginCallbacks } from "@earendil-works/pi-ai/compat";
 import type { ProviderConfig, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import type { AnyModel } from "@earendil-works/pi-ai";
 import { generatePKCE, validSecret, type HttpOptions } from "../../shared/index.ts";
-import { fetchAvailableModels, loadCodeAssist, resolveBaseUrl, PROJECT_ID_RE, type AvailableModel } from "./cloudcode.ts";
+import { CLIENT_VERSION, fetchAvailableModels, loadCodeAssist, resolveBaseUrl, PROJECT_ID_RE, type AvailableModel } from "./cloudcode.ts";
 import {
 	buildAuthorizeUrl, exchangeAuthorizationCode, parseAuthorizationInput, refreshCredentials, requireClientSecret, resolveClientSecret,
 	type AgyCredentials,
 } from "./oauth.ts";
 import { createAutomaticSecretResolver } from "./secret-resolver.ts";
 import { API_ID, createAgyStreamSimple, encodeApiKey } from "./stream.ts";
+import type { AgyVersionResolver } from "./versions.ts";
 
 export const PROVIDER_ID = "agy-subscription";
 export const DISPLAY_NAME = "Antigravity Subscription (experimental)";
@@ -27,6 +28,8 @@ interface Dependencies extends HttpOptions {
 	env?: Record<string, string | undefined>;
 	now?: () => number;
 	clientSecret?: () => string | undefined;
+	versions?: AgyVersionResolver;
+	writesAcl?: boolean;
 	/** Override the inference stream (tests). Defaults to this domain's cloudcode stream. */
 	streamSimple?: NonNullable<ProviderConfig["streamSimple"]>;
 }
@@ -53,11 +56,18 @@ export function createAgyProvider(deps: Dependencies = {}): ProviderConfig {
 	const base = resolveBaseUrl(env);
 	const now = deps.now ?? Date.now;
 	const automaticSecret = createAutomaticSecretResolver({ env, fetchImpl: deps.fetchImpl });
+	const resolveVersion = (signal?: AbortSignal) => deps.versions ? deps.versions(signal) : Promise.resolve(CLIENT_VERSION);
 	const oauthOptions = async (signal?: AbortSignal) => {
 		const secret = deps.clientSecret ? deps.clientSecret() : resolveClientSecret(env) ?? await automaticSecret(signal);
 		return { fetchImpl: deps.fetchImpl, signal, now, clientSecret: () => secret };
 	};
-	const streamSimple = deps.streamSimple ?? createAgyStreamSimple({ baseUrl: base, fetchImpl: deps.fetchImpl, now });
+	const streamSimple = deps.streamSimple ?? createAgyStreamSimple({
+		baseUrl: base,
+		fetchImpl: deps.fetchImpl,
+		now,
+		versions: deps.versions,
+		writesAcl: deps.writesAcl ?? false,
+	});
 
 	const placeholder: ProviderModelConfig = {
 		id: CATALOG_PLACEHOLDER, name: "Sign in / refresh Antigravity model catalog", api: API_ID, baseUrl: base,
@@ -81,7 +91,8 @@ export function createAgyProvider(deps: Dependencies = {}): ProviderConfig {
 		callbacks.onProgress?.("Exchanging authorization code…");
 		const credentials = await exchangeAuthorizationCode({ code: parsed.code, codeVerifier: verifier, ...await oauthOptions(callbacks.signal) });
 		callbacks.onProgress?.("Looking up your Antigravity project…");
-		const account = await loadCodeAssist(credentials.access, { baseUrl: base, fetchImpl: deps.fetchImpl, signal: callbacks.signal });
+		const version = await resolveVersion(callbacks.signal);
+		const account = await loadCodeAssist(credentials.access, { baseUrl: base, version, fetchImpl: deps.fetchImpl, signal: callbacks.signal });
 		return { ...credentials, projectId: account.projectId, ...(account.tierId ? { tierId: account.tierId } : {}) };
 	}
 
@@ -101,9 +112,6 @@ export function createAgyProvider(deps: Dependencies = {}): ProviderConfig {
 			},
 		},
 		refreshModels: async (context) => {
-			// Pi calls this twice: once with allowNetwork false to restore from the
-			// store, then with network to fetch. Restoring from `stored` is what makes
-			// the catalog survive restarts (Pi persists only what we publish).
 			if (!context.allowNetwork) {
 				const stored = (context as { stored?: { models?: unknown[] } }).stored;
 				const restored = stored?.models?.filter((m): m is NonNullable<ProviderModelConfig> =>
@@ -111,21 +119,15 @@ export function createAgyProvider(deps: Dependencies = {}): ProviderConfig {
 				return restored.length > 0 ? restored : [placeholder];
 			}
 			const credential = context.credential as { access?: unknown; projectId?: unknown } | undefined;
-			// projectId is validated with the same rule the stream applies, so a
-			// malformed stored value is refused here instead of being sent to
-			// Google in a request that cannot succeed.
 			if (!credential || !validSecret(credential.access) ||
 				typeof credential.projectId !== "string" || !PROJECT_ID_RE.test(credential.projectId)) return [placeholder];
+			const version = await resolveVersion(context.signal);
 			const { models, defaultModelId } = await fetchAvailableModels(credential.access, {
-				baseUrl: base, projectId: credential.projectId, fetchImpl: deps.fetchImpl, signal: context.signal,
+				baseUrl: base, projectId: credential.projectId, version, fetchImpl: deps.fetchImpl, signal: context.signal,
 			});
 			if (models.length === 0) return [placeholder];
 			const ordered = [...models].sort((a, b) => Number(b.id === defaultModelId) - Number(a.id === defaultModelId));
-			// provider is stamped here because the persisted entry bypasses the
-			// composer's in-memory stamping; restore filters on it.
 			const listed = ordered.map((model) => ({ ...toModelConfig(model, base), provider: PROVIDER_ID })) as unknown as ProviderModelConfig[];
-			// Persist so the catalog survives restarts; Pi writes only what we
-			// publish, and `update` is the composer's job (it applies our return).
 			await context.publish({ persist: { models: listed as unknown as AnyModel[], checkedAt: now() } });
 			return listed;
 		},

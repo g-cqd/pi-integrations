@@ -5,18 +5,21 @@ import { inferenceError, safeErrorHeaders } from "./errors.ts";
 import { requestJson, validSecret } from "../../shared/index.ts";
 import { API_ID, CATALOG_PLACEHOLDER, parseCatalog, placeholderModel, type ChatModelConfig } from "./catalog.ts";
 import { exchangeCopilotToken, installationIdentity, loginCopilot, packCredential, unpackCredential, type Dependencies } from "./oauth.ts";
-import { clientHeaders, copilotApiUrl, DEFAULT_API_URL } from "./protocol.ts";
+import { chatHeaders, copilotApiUrl, createInteractionTracker, DEFAULT_API_URL, modelHeaders } from "./protocol.ts";
+import { KNOWN_COPILOT_VERSION } from "./versions.ts";
 
 export { API_ID, CATALOG_PLACEHOLDER };
 export const PROVIDER_ID = "copilot-vscode";
 export const DISPLAY_NAME = "Copilot — VS Code-style (experimental)";
 interface ProviderDependencies extends Dependencies {
- onQuota?: (quota: CopilotQuota | undefined) => void;
- refreshPrices?: (signal?: AbortSignal) => Promise<void>;
- streamSimple: NonNullable<ProviderConfig["streamSimple"]> }
+	onQuota?: (quota: CopilotQuota | undefined) => void;
+	refreshPrices?: (signal?: AbortSignal) => Promise<void>;
+	streamSimple: NonNullable<ProviderConfig["streamSimple"]>;
+}
 
 export function createCopilotProvider(deps: ProviderDependencies): ProviderConfig {
 	const sessionId = crypto.randomUUID();
+	const nextInteractionId = createInteractionTracker();
 	const notifyQuota = (quota: CopilotQuota | undefined) => { try { deps.onQuota?.(quota); } catch {} };
 	let nativeModels = new Map<string, ChatModelConfig>();
 	// Pi dispatches extension streamers by API ID, not provider ID. Persist
@@ -43,8 +46,9 @@ export function createCopilotProvider(deps: ProviderDependencies): ProviderConfi
 			const credential = context.credential;
 			if (!credential || !("access" in credential) || !validSecret(credential.access)) return [placeholderModel];
 			const apiUrl = copilotApiUrl(credential.apiUrl);
+			const version = deps.versions ? await deps.versions(context.signal) : KNOWN_COPILOT_VERSION;
 			const payload = await requestJson(`${apiUrl}/models`, {
-				headers: { ...clientHeaders(installationIdentity(credential), sessionId), Accept: "application/json", Authorization: `Bearer ${credential.access}` },
+				headers: { ...modelHeaders(installationIdentity(credential), sessionId, version), Authorization: `Bearer ${credential.access}` },
 			}, { fetchImpl: deps.fetchImpl, signal: context.signal });
 			await deps.refreshPrices?.(context.signal);
 			const models = parseCatalog(payload, apiUrl);
@@ -62,26 +66,36 @@ export function createCopilotProvider(deps: ProviderDependencies): ProviderConfi
 				: native.api === "openai-responses" ? "/responses"
 				: native.api === "anthropic-messages" ? "/v1/messages" : undefined;
 			if (!path) throw new Error("Unsupported Copilot model protocol.");
-			const headers = new Headers(options?.headers as HeadersInit);
-			for (const [name, value] of Object.entries(clientHeaders(credential, options?.sessionId ?? sessionId))) headers.set(name, value);
 			const last = context.messages.findLast(message => message.role !== "system");
-			headers.set("X-Initiator", last?.role === "user" ? "user" : "agent");
-			headers.set("OpenAI-Intent", "conversation-agent");
+			const userInitiated = last?.role === "user";
+			const interactionId = nextInteractionId(userInitiated);
+			const effectiveSessionId = options?.sessionId ?? sessionId;
 			const vision = context.messages.some(message => (message.role === "user" || message.role === "toolResult") &&
 				Array.isArray(message.content) && message.content.some(part => part.type === "image"));
-			if (vision) headers.set("Copilot-Vision-Request", "true");
-			else headers.delete("Copilot-Vision-Request");
-			headers.set("Authorization", `Bearer ${credential.token}`);
-			headers.delete("x-api-key");
+			const buildHeaders = (version = KNOWN_COPILOT_VERSION) => {
+				const h = new Headers(options?.headers as HeadersInit);
+				for (const [name, value] of Object.entries(chatHeaders(credential, effectiveSessionId, interactionId, userInitiated, version))) {
+					h.set(name, value);
+				}
+				if (vision) h.set("Copilot-Vision-Request", "true");
+				else h.delete("Copilot-Vision-Request");
+				if (native.api === "anthropic-messages") h.set("anthropic-version", "2023-06-01");
+				h.set("Authorization", `Bearer ${credential.token}`);
+				h.delete("x-api-key");
+				return h;
+			};
+			const headers = buildHeaders();
 			const fetchImpl = options?.fetch ?? deps.fetchImpl ?? fetch;
 			// Keep SDK defaults, callbacks and SSE conversion, but pin every outgoing
 			// request to the credential endpoint; never follow redirects with tokens.
 			const guardedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
 				const url = new URL(input instanceof Request ? input.url : String(input));
 				if (url.origin !== credential.apiUrl || url.pathname !== path || url.username || url.password) throw new Error("Untrusted Copilot inference endpoint.");
+				const version = deps.versions ? await deps.versions(options?.signal) : KNOWN_COPILOT_VERSION;
+				const activeHeaders = version === KNOWN_COPILOT_VERSION ? headers : buildHeaders(version);
 				const outgoing = new Headers(input instanceof Request ? input.headers : undefined);
 				new Headers(init?.headers).forEach((value, name) => outgoing.set(name, value));
-				headers.forEach((value, name) => outgoing.set(name, value));
+				activeHeaders.forEach((value, name) => outgoing.set(name, value));
 				outgoing.delete("x-api-key");
 				outgoing.set("X-Request-Id", crypto.randomUUID());
 				let response: Response;

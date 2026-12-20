@@ -15,6 +15,7 @@ import {
 } from "./oauth.ts";
 import { fetchCodexCatalog } from "./catalog.ts";
 import { mergeCatalog, staticModels } from "./models.ts";
+import { KNOWN_CODEX_VERSION, type CodexVersionResolver } from "./versions.ts";
 import { validSecret } from "../../shared/index.ts";
 import type { AnyModel } from "@earendil-works/pi-ai";
 import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
@@ -32,6 +33,8 @@ interface Dependencies extends HttpOptions {
 	sleep?: typeof waitFor;
 	/** Override the catalog host. Defaults to the host observed in the `codex` CLI. */
 	baseUrl?: string;
+	/** Dynamic Codex CLI version resolver for catalog headers & query version. */
+	versions?: CodexVersionResolver;
 	/** Injectable so tests never bind port 1455. */
 	startLoopback?: (options: LoopbackOptions) => Promise<LoopbackServer>;
 }
@@ -141,11 +144,16 @@ export function createCodexProvider(deps: Dependencies): ProviderConfig {
 					typeof m === "object" && m !== null && Array.isArray((m as { input?: unknown }).input)) ?? [];
 				return restored.length > 0 ? restored : fallback;
 			}
-			const credential = context.credential as { access?: unknown } | undefined;
+			const credential = context.credential as { access?: unknown; accountId?: unknown } | undefined;
 			if (!credential || !validSecret(credential.access)) return fallback;
 			try {
+				const version = deps.versions ? await deps.versions(context.signal) : KNOWN_CODEX_VERSION;
 				const remote = await fetchCodexCatalog(credential.access, {
-					fetchImpl: deps.fetchImpl, signal: context.signal, baseUrl: deps.baseUrl,
+					fetchImpl: deps.fetchImpl,
+					signal: context.signal,
+					baseUrl: deps.baseUrl,
+					version,
+					accountId: typeof credential.accountId === "string" ? credential.accountId : undefined,
 				});
 				// An empty catalog means "nothing to offer", which is worse than
 				// the static list, so it is treated as a failed refresh.

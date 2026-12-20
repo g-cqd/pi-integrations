@@ -5,7 +5,9 @@
  * Endpoint evidence is in models.ts. This module owns only the request shape,
  * the credential-safe failure description, and the parsing rules.
  */
-import { requestText, validSecret, type HttpOptions } from "../../shared/index.ts";
+import { isPlainVersion, requestText, validSecret, type HttpOptions } from "../../shared/index.ts";
+import { accountIdOf, ORIGINATOR } from "./oauth.ts";
+import { codexUserAgent, KNOWN_CODEX_VERSION } from "./versions.ts";
 
 /** Host and path observed in the `codex` CLI (see models.ts for the evidence). */
 export const CODEX_API_BASE_URL = "https://chatgpt.com/backend-api";
@@ -130,13 +132,25 @@ function catalogFrom(list: unknown[]): CodexModelInfo[] {
  * Fetch the account's catalog. Requires the access token; the backend refuses
  * anonymous calls, so this is never attempted without one.
  */
-export async function fetchCodexCatalog(accessToken: string, opts: HttpOptions & { baseUrl?: string } = {}): Promise<CodexModelInfo[]> {
+export async function fetchCodexCatalog(
+	accessToken: string,
+	opts: HttpOptions & { baseUrl?: string; version?: string; accountId?: string } = {},
+): Promise<CodexModelInfo[]> {
 	if (!validSecret(accessToken)) throw new Error("No Codex access token for the model catalog. Run /login.");
 	const base = opts.baseUrl ?? CODEX_API_BASE_URL;
-	const { response, text } = await requestText(`${base}${CODEX_MODELS_PATH}`, {
-		method: "GET",
-		headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json" },
-	}, opts);
+	const version = isPlainVersion(opts.version) ? opts.version : KNOWN_CODEX_VERSION;
+	const url = `${base}${CODEX_MODELS_PATH}?client_version=${encodeURIComponent(version)}`;
+	const accountId = opts.accountId ?? accountIdOf(accessToken);
+	const headers: Record<string, string> = {
+		Authorization: `Bearer ${accessToken}`,
+		Accept: "*/*",
+		"Accept-Encoding": "gzip",
+		"User-Agent": codexUserAgent(version),
+		version,
+		originator: ORIGINATOR,
+		...(accountId ? { "chatgpt-account-id": accountId } : {}),
+	};
+	const { response, text } = await requestText(url, { method: "GET", headers }, opts);
 	if (!response.ok) throw new Error(describeFailure("Codex model catalog", response.status, text));
 	let parsed: unknown;
 	try { parsed = JSON.parse(text); } catch { throw new Error("Codex model catalog returned an invalid response."); }

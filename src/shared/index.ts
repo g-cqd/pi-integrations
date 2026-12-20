@@ -6,3 +6,4 @@ export * from "./polling.ts";
 export * from "./jwt.ts";
 export * from "./loopback.ts";
 export * from "./sse.ts";
+export * from "./remote-version.ts";

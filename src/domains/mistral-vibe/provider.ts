@@ -1,102 +1,228 @@
 /**
- * Browser sign-in protocol observed in Mistral's public Vibe source.
- * PKCE process -> browser approval -> poll -> API-key exchange, not OAuth refresh.
+ * Pi provider that authenticates like the Vibe CLI: OIDC ID token as the Bearer
+ * credential plus the tenant headers the Mistral platform gateway requires, so
+ * model requests land on the account's Vibe subscription.
+ *
+ * The stored credential keeps the ID token in `access`, the rotating refresh
+ * token in `refresh`, the safety-margined ID token expiry in `expires`, and the
+ * validated tenant IDs in `env` (`VIBE_ORG_ID`, `VIBE_WORKSPACE_ID`), which
+ * interpolate into `TENANT_HEADERS`. Every completion rides Vibe attribution in
+ * its body's `metadata` so usage lands in Vibe's request marts.
  */
+import type { OAuthLoginCallbacks } from "@earendil-works/pi-ai/compat";
 import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { generatePKCE } from "../../shared/pkce.ts";
+import { awaitAuthorizationInput, startLoopback, type LoopbackServer } from "../../shared/loopback.ts";
+import { validSecret, type HttpOptions } from "../../shared/index.ts";
+import { selectMistralCatalog } from "../mistral/provider.ts";
+import { VIBE_VERSION, withVibeAttribution } from "./attribution.ts";
 import {
-	apiKeyCredentials, trustedUrl, HttpStatusError, record, requestJson, validSecret, waitFor, pollUntil, type HttpOptions,
-} from "../../shared/index.ts";
+	AUDIENCE,
+	REDIRECT_URI,
+	buildAuthorizeUrl,
+	discoverEndpoints,
+	discoverWorkspace,
+	exchangeAuthorizationCode,
+	isValidTenantId,
+	refreshVibeTokens,
+	validatedIdToken,
+	type OidcEndpoints,
+	type VibeTokens,
+} from "./oauth.ts";
+import { vibeUserAgent, type VibeVersionResolver } from "./versions.ts";
+
+export { selectMistralCatalog };
 
 export const PROVIDER_ID = "mistral-vibe";
 
 /**
- * The whole of Pi's Mistral catalog, which is what this domain offers. Every entry is declared for
- * the conversations API, and the sign-in key is not scoped to one model: a Vibe-issued key answered
- * `zai-glm-5-3` on `/v1/chat/completions` (probed 2026-10-27), so narrowing the list to a single
- * model hid models the key can actually run. Throws on an empty catalog rather than registering a
- * provider with no models.
+ * Tenant headers the platform gateway requires with an ID token, plus the
+ * Mistral Vibe CLI User-Agent (`mistral-client-python/Mistral-Vibe/<ver>`).
+ * Tenant values are env templates resolved from the stored credential's `env`.
  */
-export function selectMistralCatalog<T extends { id: string }>(models: readonly T[]): T[] {
-	if (models.length === 0) {
-		throw new Error("Pi's Mistral catalog is empty; update Pi or this domain.");
-	}
-	return [...models];
-}
-const CONSOLE = "https://console.mistral.ai";
-const AUTH_API = CONSOLE + "/api";
+export const TENANT_HEADERS = {
+	"x-external-organization-id": "$VIBE_ORG_ID",
+	"x-external-workspace-id": "$VIBE_WORKSPACE_ID",
+	"user-agent": vibeUserAgent(VIBE_VERSION),
+} as const;
+
+const LOOPBACK_PORT = 8766;
+const LOOPBACK_PATH = "/callback";
+const LOGIN_TOTAL_TIMEOUT_MS = 10 * 60 * 1000;
+
+type LoopbackStarter = (options: {
+	port: number;
+	path: string;
+	state: string;
+	signal?: AbortSignal;
+}) => Promise<LoopbackServer>;
 
 interface Dependencies extends HttpOptions {
 	models: NonNullable<ProviderConfig["models"]>;
 	streamSimple: NonNullable<ProviderConfig["streamSimple"]>;
 	now?: () => number;
-	sleep?: typeof waitFor;
+	random?: () => string;
+	loopback?: LoopbackStarter;
+	versions?: VibeVersionResolver;
+}
+
+function randomToken(): string {
+	return Array.from(crypto.getRandomValues(new Uint8Array(32)),
+		(b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Parse a pasted loopback redirect URL; rejects duplicate code/state params and foreign origins. */
+export function parseCallbackCode(pasted: string, expectedState: string): string {
+	const text = pasted.trim();
+	if (!text || text.length > 4096 || !expectedState) throw new Error("Invalid pasted redirect URL.");
+	let url: URL;
+	try { url = new URL(text); } catch { throw new Error("Invalid pasted redirect URL."); }
+	const expected = new URL(REDIRECT_URI);
+	if (url.origin !== expected.origin || url.username || url.password || url.hash ||
+		url.pathname !== expected.pathname) {
+		throw new Error("The pasted redirect URL is not the sign-in redirect.");
+	}
+	if (url.searchParams.has("error")) {
+		throw new Error("Authorization was not completed. Restart /login.");
+	}
+	const codes = url.searchParams.getAll("code");
+	const states = url.searchParams.getAll("state");
+	if (codes.length !== 1 || states.length !== 1) {
+		throw new Error("The pasted redirect URL does not match this sign-in attempt.");
+	}
+	const [code, state] = [codes[0]!, states[0]!];
+	if (!validSecret(code) || state !== expectedState) {
+		throw new Error("The pasted redirect URL does not match this sign-in attempt.");
+	}
+	return code;
+}
+
+function requireTenantEnv(credentials: Record<string, unknown>): { VIBE_ORG_ID: string; VIBE_WORKSPACE_ID: string } {
+	const env = credentials.env;
+	if (!env || typeof env !== "object" || Array.isArray(env)) {
+		throw new Error("Mistral Vibe credentials are missing tenant metadata. Run /login again.");
+	}
+	const record = env as Record<string, unknown>;
+	if (!isValidTenantId(record.VIBE_ORG_ID) || !isValidTenantId(record.VIBE_WORKSPACE_ID)) {
+		throw new Error("Mistral Vibe credentials have invalid tenant metadata. Run /login again.");
+	}
+	return { VIBE_ORG_ID: record.VIBE_ORG_ID, VIBE_WORKSPACE_ID: record.VIBE_WORKSPACE_ID };
 }
 
 export function createMistralVibeProvider(deps: Dependencies): ProviderConfig {
 	const now = deps.now ?? Date.now;
-	const sleep = deps.sleep ?? waitFor;
-	const json = (url: string, init: RequestInit, signal?: AbortSignal) =>
-		requestJson(url, init, { fetchImpl: deps.fetchImpl, signal });
+	const random = deps.random ?? randomToken;
+	const startServer = deps.loopback ?? startLoopback;
+	const fallbackSessionId = crypto.randomUUID();
+	// Endpoints discovered once per provider instance; concurrent callers share one in-flight lookup.
+	let endpoints: OidcEndpoints | undefined;
+	let discoveryInFlight: Promise<OidcEndpoints> | undefined;
+	const resolveEndpoints = async (signal?: AbortSignal) => {
+		if (endpoints) return endpoints;
+		if (!discoveryInFlight) {
+			discoveryInFlight = discoverEndpoints({ ...deps, signal })
+				.then((resolved) => { endpoints = resolved; return resolved; })
+				.finally(() => { discoveryInFlight = undefined; });
+		}
+		return discoveryInFlight;
+	};
+
+	function loginCredentials(tokens: VibeTokens, expiresAtMs: number, organizationId: string, workspaceId: string) {
+		if (tokens.refreshToken === null) {
+			throw new Error("OIDC sign-in returned no refresh token; sign in again.");
+		}
+		return {
+			access: tokens.idToken,
+			refresh: tokens.refreshToken,
+			expires: expiresAtMs,
+			env: { VIBE_ORG_ID: organizationId, VIBE_WORKSPACE_ID: workspaceId },
+		};
+	}
+
 	return {
-		name: "Mistral Vibe (experimental)",
-		baseUrl: "https://api.mistral.ai",
+		name: "Mistral Vibe",
+		baseUrl: AUDIENCE,
 		api: "mistral-conversations",
 		models: deps.models,
-		streamSimple: deps.streamSimple,
+		streamSimple: (model, context, options) => {
+			const resolveVersion = deps.versions ? () => deps.versions!(options?.signal) : undefined;
+			const attributed = withVibeAttribution(options ?? {}, context.messages, {
+				fallbackSessionId,
+				resolveVersion,
+			});
+			return deps.streamSimple(model, context, attributed);
+		},
+		headers: { ...TENANT_HEADERS },
 		oauth: {
-			// Pi uses its OAuth UI/storage compatibility layer for this browser flow.
-			// The service returns an API key, not OAuth access/refresh tokens.
-			name: "Mistral Vibe (experimental)",
-			login: async (callbacks) => {
+			name: "Mistral Vibe (Vibe CLI sign-in)",
+			isSubscription: true,
+			login: async (callbacks: OAuthLoginCallbacks) => {
 				callbacks.signal?.throwIfAborted();
 				const { verifier, challenge } = await generatePKCE();
 				callbacks.signal?.throwIfAborted();
-				const total = AbortSignal.timeout(10 * 60 * 1000);
+				const state = random();
+				const nonce = random();
+				const oidc = await resolveEndpoints(callbacks.signal);
+				callbacks.signal?.throwIfAborted();
+				const url = buildAuthorizeUrl(oidc, { state, nonce, codeChallenge: challenge });
+				const total = AbortSignal.timeout(LOGIN_TOTAL_TIMEOUT_MS);
 				const signal = callbacks.signal ? AbortSignal.any([callbacks.signal, total]) : total;
-				const startTime = now();
-				const started = record(await json(AUTH_API + "/vibe/sign-in", {
-					method: "POST", headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ code_challenge: challenge, code_challenge_method: "S256" }),
-				}, signal));
-				if (typeof started.process_id !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(started.process_id)) throw new Error("Invalid Vibe sign-in process.");
-				const signInUrl = trustedUrl(started.sign_in_url, CONSOLE);
-				const pollUrl = trustedUrl(started.poll_url, AUTH_API);
-				const expiry = typeof started.expires_at === "string" ? Date.parse(started.expires_at) : NaN;
-				if (!Number.isFinite(expiry) || expiry <= now()) throw new Error("Invalid or expired Vibe sign-in process.");
-				const deadline = Math.min(expiry, startTime + 10 * 60 * 1000);
-				callbacks.onAuth({ url: signInUrl, instructions: "Sign in to Mistral in your browser. Pi will poll and exchange the approved process for an API key." });
-				const exchangeToken = await pollUntil<string>({
-					deadline, intervalMs: 3000, signal, now, sleep,
-					onPending: () => callbacks.onProgress?.("Waiting for Mistral browser sign-in…"),
-					poll: async () => {
-						let raw: unknown;
-						try { raw = await json(pollUrl, {}, signal); }
-						catch (error) {
-							if (error instanceof HttpStatusError && error.status === 410) throw new Error("Vibe browser sign-in expired; restart /login.");
-							throw error;
-						}
-						const polled = record(raw);
-						if (polled.status === "completed") {
-							if (!validSecret(polled.exchange_token)) throw new Error("Vibe sign-in returned no valid exchange token.");
-							return { state: "complete", value: polled.exchange_token };
-						}
-						if (polled.status === "denied") throw new Error("Vibe browser sign-in was denied.");
-						if (polled.status === "expired") throw new Error("Vibe browser sign-in expired.");
-						if (polled.status !== "pending") throw new Error("Vibe browser sign-in failed or returned an unknown state.");
-						return { state: "pending" };
-					},
-				});
-				signal.throwIfAborted();
-				const exchanged = record(await json(AUTH_API + "/vibe/sign-in/" + encodeURIComponent(started.process_id) + "/exchange", {
-					method: "POST", headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({ exchange_token: exchangeToken, code_verifier: verifier }),
-				}, signal));
-				if (!validSecret(exchanged.api_key)) throw new Error("Vibe exchange returned no valid API key.");
-				return apiKeyCredentials(exchanged.api_key, now());
+				let loopback: LoopbackServer | undefined;
+				try {
+					try {
+						loopback = await startServer({ port: LOOPBACK_PORT, path: LOOPBACK_PATH, state, signal });
+					} catch {
+						// Port 8766 is busy: fall back to pasting the redirect URL.
+					}
+					callbacks.onAuth({
+						url,
+						instructions: loopback
+							? "Sign in to Mistral in your browser. Pi completes the sign-in from the local redirect."
+							: "Sign in to Mistral in your browser, then paste the full redirect URL (http://127.0.0.1:8766/callback?…) here.",
+					});
+					const manual = callbacks.onManualCodeInput
+						?? (loopback ? undefined : () => callbacks.onPrompt({
+							message: "Paste the full redirect URL from the browser's address bar:",
+							placeholder: "http://127.0.0.1:8766/callback?code=…",
+						}));
+					const input = await awaitAuthorizationInput({ loopback, manual });
+					signal.throwIfAborted();
+					const code = input.type === "callback" ? input.code : parseCallbackCode(input.input, state);
+					const tokens = await exchangeAuthorizationCode(oidc, code, verifier, { ...deps, signal });
+					const id = validatedIdToken(tokens.idToken, { nonce, now: now() });
+					signal.throwIfAborted();
+					const wantedWorkspaceId = process.env.VIBE_CLI_OIDC_WORKSPACE_ID?.trim() || undefined;
+					const tenant = await discoverWorkspace(tokens.idToken, { ...deps, signal, wantedWorkspaceId });
+					signal.throwIfAborted();
+					return loginCredentials(tokens, id.expiresAtMs, tenant.organizationId, tenant.workspaceId);
+				} finally {
+					loopback?.close();
+				}
 			},
-			refreshToken: async (credentials, signal) => { signal?.throwIfAborted(); return credentials; },
-			getApiKey: (credentials) => credentials.access,
+			refreshToken: async (credentials, signal) => {
+				signal?.throwIfAborted();
+				if (!validSecret(credentials.refresh)) {
+					throw new Error("Mistral Vibe credentials cannot be refreshed. Run /login again.");
+				}
+				const env = requireTenantEnv(credentials as Record<string, unknown>);
+				const oidc = await resolveEndpoints(signal);
+				const tokens = await refreshVibeTokens(oidc, credentials.refresh, { ...deps, signal });
+				const id = validatedIdToken(tokens.idToken, { now: now() });
+				return {
+					...credentials,
+					access: tokens.idToken,
+					refresh: tokens.refreshToken ?? credentials.refresh,
+					expires: id.expiresAtMs,
+					env,
+				};
+			},
+			getApiKey: (credentials) => {
+				if (!validSecret(credentials.access)) {
+					throw new Error("Mistral Vibe credentials are invalid. Run /login again.");
+				}
+				requireTenantEnv(credentials as Record<string, unknown>);
+				return credentials.access;
+			},
 		},
 	};
 }

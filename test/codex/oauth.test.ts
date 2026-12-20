@@ -24,7 +24,7 @@ test("endpoints, client id, scope and redirect are explicit", () => {
 	assert.equal(AUTHORIZE_URL, "https://auth.openai.com/oauth/authorize");
 	assert.equal(TOKEN_URL, "https://auth.openai.com/oauth/token");
 	assert.equal(REDIRECT_URI, "http://localhost:1455/auth/callback");
-	assert.equal(SCOPE, "openid profile email offline_access");
+	assert.equal(SCOPE, "openid profile email offline_access api.connectors.read api.connectors.invoke");
 	assert.equal(DEVICE_USER_CODE_URL, "https://auth.openai.com/api/accounts/deviceauth/usercode");
 	assert.equal(DEVICE_TOKEN_URL, "https://auth.openai.com/api/accounts/deviceauth/token");
 	assert.equal(DEVICE_VERIFICATION_URI, "https://auth.openai.com/codex/device");
@@ -38,7 +38,7 @@ test("authorization URL carries PKCE, state, scope and the Codex client paramete
 	assert.deepEqual(q, {
 		response_type: "code", client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, scope: SCOPE,
 		code_challenge: "synthetic-challenge", code_challenge_method: "S256", state: STATE,
-		id_token_add_organizations: "true", codex_cli_simplified_flow: "true", originator: "pi",
+		id_token_add_organizations: "true", codex_cli_simplified_flow: "true", originator: "codex_cli_rs",
 	});
 });
 

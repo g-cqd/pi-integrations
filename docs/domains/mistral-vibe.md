@@ -1,21 +1,32 @@
 # Mistral Vibe Domain (`mistral-vibe`)
 
 - **Provider ID:** `mistral-vibe`
-- **Login Label:** **Mistral Vibe (experimental)**
-- **Credential Type:** Browser PKCE approval exchanged for a Mistral API key
-- **Models Offered:** Pi's whole Mistral catalog (37 models as of pi-ai 1.4.0), including `mistral-large-4` (**Mistral Large 4**, 1M context, reasoning + vision) and the `zai-glm-5-*` / `glm-5-2` reasoning models. The key is a standard Mistral API key, not scoped to one model: a Vibe-issued key answered `zai-glm-5-3` on `/v1/chat/completions` (probed 2026-10-27).
+- **Login Label:** **Mistral Vibe (Vibe CLI sign-in)**
+- **Credential Type:** OIDC ID token (subscription), rotating refresh token
+- **Models Offered:** Pi's Mistral catalog overlaid with sanitized chat models from Pi's cached `models-store.json`.
+
+This domain authenticates like the Mistral Vibe CLI (`3.2.1`, tracked hourly via Homebrew's `mistral-vibe` formula), so model requests land on the account's Vibe subscription credits instead of an API-key billing pool.
 
 ---
 
-## Sign-In Flow
+## How requests authenticate
 
-Adapted from Mistral's public Vibe CLI source (`4ae5c5955da8e761318916bdb1a7f46f0b50c7d0`):
+```
+Authorization: Bearer <OIDC ID token>
+x-external-organization-id: <discovered organization>
+x-external-workspace-id:    <discovered workspace>
+user-agent: mistral-client-python/Mistral-Vibe/<version>
+```
 
-1. Generates a fresh PKCE `S256` verifier and challenge.
-2. Calls `POST https://console.mistral.ai/api/vibe/sign-in` with the challenge.
-3. Validates the returned `process_id`, future `expires_at` timestamp, and Console origin/path boundaries (`trustedUrl`).
-4. Displays the browser sign-in URL and polls `poll_url` every 3 seconds (capped at 10 minutes).
-5. On `status === "completed"`, exchanges `exchange_token` + `code_verifier` at `POST /api/vibe/sign-in/<process_id>/exchange` and stores the returned `api_key`.
+Completion bodies carry Vibe CLI's `metadata` (`call_source: vibe_code`, `host_kind: local`, `call_type`, `session_id`, `version`, etc.) so usage is attributed to Vibe quota. Tenant headers are resolved from the stored credential's `env` (`VIBE_ORG_ID`, `VIBE_WORKSPACE_ID`), validated against `/^[A-Za-z0-9._-]{1,128}$/`. `VIBE_CLI_OIDC_WORKSPACE_ID` selects a workspace at sign-in.
 
-> [!NOTE]
-> The service issues a standard Mistral API key rather than an OAuth refresh token pair. Manage or revoke keys in the Mistral Console. This domain never reads Vibe's local Keychain or configuration files.
+---
+
+## Sign-In & Refresh
+
+1. Discovers `https://auth.mistral.ai/.well-known/openid-configuration` (HTTPS on issuer origin, no encoded traversal).
+2. Opens the authorization URL (`client_id 829da7e7-…`, `audience https://api.mistral.ai`, `scope openid offline_access email profile`, PKCE `S256`, `state`, `nonce`).
+3. Listens on `http://127.0.0.1:8766/callback` while racing `onManualCodeInput` (falling back to pasted redirect URL if port 8766 is busy).
+4. Exchanges the code + PKCE verifier (public client) and validates ID token `iss`, `aud`, `nonce`, `sub`, and future `exp` with a proactive refresh safety margin (`min(5 min, 10% remaining)`).
+5. Discovers the tenant via `GET https://api.mistral.ai/v1/users/me/workspaces` and stores the credential with tenant IDs in `env`.
+6. Refresh rotates tokens against the cached token endpoint and preserves validated tenant IDs.

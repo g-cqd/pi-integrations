@@ -1,8 +1,15 @@
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai/compat";
 import { pollUntil, record, requestJson, trustedUrl, validSecret, waitFor, type HttpOptions } from "../../shared/index.ts";
-import { CLIENT_ID, copilotApiUrl, DEFAULT_API_URL, USER_AGENT, type InstallationIdentity } from "./protocol.ts";
+import {
+	CLIENT_ID, copilotApiUrl, copilotUserAgent, DEFAULT_API_URL, TOKEN_API_VERSION, type InstallationIdentity,
+} from "./protocol.ts";
+import { KNOWN_COPILOT_VERSION, type CopilotVersionResolver } from "./versions.ts";
 
-export interface Dependencies extends HttpOptions { now?: () => number; sleep?: typeof waitFor }
+export interface Dependencies extends HttpOptions {
+	now?: () => number;
+	sleep?: typeof waitFor;
+	versions?: CopilotVersionResolver;
+}
 export interface CopilotCredentials extends OAuthCredentials, InstallationIdentity { apiUrl: string }
 const positive = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
@@ -13,8 +20,14 @@ export function installationIdentity(value: Record<string, unknown>): Installati
 
 export async function exchangeCopilotToken(githubToken: string, identity: InstallationIdentity, deps: Dependencies): Promise<CopilotCredentials> {
 	if (!validSecret(githubToken)) throw new Error("Invalid GitHub credential; restart /login.");
+	const version = deps.versions ? await deps.versions(deps.signal) : KNOWN_COPILOT_VERSION;
 	const raw = record(await requestJson("https://api.github.com/copilot_internal/v2/token", {
-		headers: { Authorization: `token ${githubToken}`, Accept: "application/json", "User-Agent": USER_AGENT, "X-GitHub-Api-Version": "2025-04-01" },
+		headers: {
+			Authorization: `token ${githubToken}`,
+			Accept: "application/json",
+			"User-Agent": copilotUserAgent(version),
+			"X-GitHub-Api-Version": TOKEN_API_VERSION,
+		},
 	}, deps));
 	const now = (deps.now ?? Date.now)();
 	if (!validSecret(raw.token) || !positive(raw.expires_at) || !positive(raw.refresh_in) ||
@@ -31,8 +44,10 @@ export async function exchangeCopilotToken(githubToken: string, identity: Instal
 
 export async function loginCopilot(callbacks: OAuthLoginCallbacks, deps: Dependencies): Promise<CopilotCredentials> {
 	callbacks.signal?.throwIfAborted();
+	const version = deps.versions ? await deps.versions(callbacks.signal) : KNOWN_COPILOT_VERSION;
+	const ua = copilotUserAgent(version);
 	const raw = record(await requestJson("https://github.com/login/device/code", {
-		method: "POST", headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT },
+		method: "POST", headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": ua },
 		body: new URLSearchParams({ client_id: CLIENT_ID, scope: "user:email" }),
 	}, { ...deps, signal: callbacks.signal }));
 	if (!validSecret(raw.device_code) || !validSecret(raw.user_code) || !positive(raw.interval) || !positive(raw.expires_in) ||
@@ -48,7 +63,7 @@ export async function loginCopilot(callbacks: OAuthLoginCallbacks, deps: Depende
 		delayFirst: true, now, sleep: deps.sleep, signal,
 		poll: async () => {
 			const result = record(await requestJson("https://github.com/login/oauth/access_token", {
-				method: "POST", headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": USER_AGENT },
+				method: "POST", headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": ua },
 				body: new URLSearchParams({ client_id: CLIENT_ID, device_code: deviceCode, grant_type: "urn:ietf:params:oauth:grant-type:device_code" }),
 			}, { ...deps, signal }));
 			if (validSecret(result.access_token)) return { state: "complete", value: result.access_token };

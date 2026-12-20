@@ -1,164 +1,268 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "bun:test";
-import { createMistralVibeProvider, selectMistralCatalog } from "../../src/domains/mistral-vibe/provider.ts";
+import { getModels, normalizeContext } from "@earendil-works/pi-ai/compat";
+import {
+	createMistralVibeProvider, parseCallbackCode, TENANT_HEADERS,
+} from "../../src/domains/mistral-vibe/provider.ts";
+import {
+	CLIENT_ID, ISSUER, REDIRECT_URI, discoverEndpoints, discoverWorkspace, validatedIdToken,
+} from "../../src/domains/mistral-vibe/oauth.ts";
+import {
+	injectVibeMetadata, terminalEmulator, vibeCallType, vibeRequestMetadata, withVibeAttribution,
+} from "../../src/domains/mistral-vibe/attribution.ts";
+import { loadMistralVibeCatalog, sanitizeCachedMistralModel } from "../../src/domains/mistral-vibe/catalog.ts";
+import { createVibeVersions, KNOWN_VIBE_VERSION, parseVibeFormulaVersion, vibeUserAgent } from "../../src/domains/mistral-vibe/versions.ts";
+import { syntheticJwt } from "../support/jwt.ts";
 import { sequenceFetch, virtualClock, loginCallbacks } from "../support/fixtures.ts";
 
-function fixture(payloads: unknown[]) {
+const NOW = Date.parse("2030-01-01T00:00:00Z");
+const EXP = Math.floor(NOW / 1000) + 3600;
+
+const discoveryDoc = {
+	issuer: ISSUER,
+	authorization_endpoint: `${ISSUER}/oauth2/auth`,
+	token_endpoint: `${ISSUER}/oauth2/token`,
+};
+
+function makeIdToken(overrides: Record<string, unknown> = {}) {
+	return syntheticJwt({
+		iss: ISSUER,
+		aud: CLIENT_ID,
+		sub: "user-synthetic-1",
+		nonce: "rand-2",
+		exp: EXP,
+		...overrides,
+	});
+}
+
+function makeFixture(payloads: unknown[], opts: { loopback?: any; onManualCodeInput?: () => Promise<string> } = {}) {
 	const { calls, fetchImpl } = sequenceFetch(payloads);
-	const clock = virtualClock(Date.parse("2030-01-01T00:00:00Z"));
+	const clock = virtualClock(NOW);
+	let counter = 0;
 	const links: string[] = [];
 	const config = createMistralVibeProvider({
-		models: [], streamSimple: () => { throw new Error("Do not infer during login"); },
-		fetchImpl, ...clock,
+		models: getModels("mistral"),
+		streamSimple: () => { throw new Error("Do not infer during login"); },
+		fetchImpl,
+		now: clock.now,
+		random: () => `rand-${++counter}`,
+		loopback: opts.loopback ?? (async () => ({
+			url: REDIRECT_URI,
+			result: Promise.resolve("synthetic-auth-code"),
+			close: () => {},
+		})),
 	});
-	const callbacks = loginCallbacks({ onAuth: ({ url }) => { links.push(url); } });
+	const callbacks = loginCallbacks({
+		onAuth: ({ url }) => { links.push(url); },
+		...(opts.onManualCodeInput ? { onManualCodeInput: opts.onManualCodeInput } : {}),
+	});
 	return { config, calls, callbacks, links };
 }
 
-const process = {
-	process_id: "synthetic-process", sign_in_url: "https://console.mistral.ai/vibe/sign-in?process=synthetic",
-	poll_url: "https://console.mistral.ai/api/vibe/sign-in/synthetic-process",
-	expires_at: "2030-01-01T00:01:00Z",
-};
-const complete = { status: "completed", exchange_token: "synthetic-exchange-token" };
+test("OIDC login discovers endpoints, exchanges PKCE code, validates ID token with safety margin, and discovers workspace", async () => {
+	const idToken = makeIdToken();
+	const f = makeFixture([
+		discoveryDoc,
+		{ id_token: idToken, access_token: "synthetic-access", refresh_token: "synthetic-refresh", expires_in: 3600, token_type: "Bearer" },
+		{ workspaces: [{ id: "ws_123", organization_id: "org_456" }] },
+	]);
+	const cred = await f.config.oauth!.login(f.callbacks);
+	assert.equal(cred.access, idToken);
+	assert.equal(cred.refresh, "synthetic-refresh");
+	// 3600s remaining -> safety margin = min(5 min, 10% = 6 min) = 5 min = 300_000 ms
+	assert.equal(cred.expires, EXP * 1000 - 300_000);
+	assert.deepEqual((cred as Record<string, unknown>).env, { VIBE_ORG_ID: "org_456", VIBE_WORKSPACE_ID: "ws_123" });
+	assert.equal(f.config.oauth!.isSubscription, true);
+	assert.equal(f.config.oauth!.getApiKey(cred), idToken);
+	assert.equal(TENANT_HEADERS["user-agent"], vibeUserAgent(KNOWN_VIBE_VERSION));
+	assert.match(TENANT_HEADERS["user-agent"], /^mistral-client-python\/Mistral-Vibe\//);
 
-test("full Vibe browser login binds process creation to a PKCE exchange and returns an API key", async () => {
-	const f = fixture([process, { status: "pending" }, complete, { api_key: "synthetic-mistral-key" }]);
-	const credentials = await f.config.oauth!.login(f.callbacks);
-	assert.equal(credentials.access, "synthetic-mistral-key");
-	assert.equal(credentials.refresh, "", "there is no OAuth refresh token in this protocol");
-	assert.deepEqual(f.links, [process.sign_in_url]);
-	assert.equal(f.calls[0].url, "https://console.mistral.ai/api/vibe/sign-in");
-	assert.equal(f.calls[3].url, "https://console.mistral.ai/api/vibe/sign-in/synthetic-process/exchange");
-	const start = JSON.parse(String(f.calls[0].init.body));
-	const exchange = JSON.parse(String(f.calls[3].init.body));
-	assert.equal(start.code_challenge_method, "S256");
-	assert.equal(start.code_challenge, createHash("sha256").update(exchange.code_verifier).digest("base64url"));
-	assert.equal(exchange.exchange_token, complete.exchange_token);
-	assert.equal(await f.config.oauth!.refreshToken(credentials, new AbortController().signal), credentials);
-	assert.equal(f.calls.length, 4, "no fabricated refresh request");
+	const authUrl = new URL(f.links[0]!);
+	assert.equal(authUrl.searchParams.get("client_id"), CLIENT_ID);
+	assert.equal(authUrl.searchParams.get("state"), "rand-1");
+	assert.equal(authUrl.searchParams.get("nonce"), "rand-2");
+	const exchangeBody = new URLSearchParams(String(f.calls[1].init.body));
+	assert.equal(exchangeBody.get("code"), "synthetic-auth-code");
+	assert.equal(
+		authUrl.searchParams.get("code_challenge"),
+		createHash("sha256").update(exchangeBody.get("code_verifier")!).digest("base64url"),
+	);
 });
 
-for (const patch of [
-	{ poll_url: "https://untrusted.invalid/steal" },
-	{ poll_url: "https://console.mistral.ai/outside-api" },
-	{ poll_url: "https://user:password@console.mistral.ai/api/poll" },
-	{ sign_in_url: "https://untrusted.invalid/login" },
-	{ process_id: "../other-process" },
-	{ expires_at: "not-a-date" },
-	{ expires_at: "2029-12-31T23:00:00Z" },
-]) {
-	test(`invalid Vibe process metadata fails before browser/poll: ${Object.keys(patch)[0]} ${JSON.stringify(patch)}`, async () => {
-		const f = fixture([{ ...process, ...patch }]);
-		await assert.rejects(f.config.oauth!.login(f.callbacks));
-		assert.equal(f.calls.length, 1);
-		assert.equal(f.links.length, 0);
+test("OIDC refresh rotates tokens, rejects missing refresh or tenant env, and preserves validated tenant metadata", async () => {
+	const freshId = makeIdToken({ exp: EXP + 7200 });
+	const f = makeFixture([
+		discoveryDoc,
+		{ id_token: freshId, access_token: "new-access", refresh_token: "rotated-refresh", expires_in: 7200, token_type: "Bearer" },
+	]);
+	const refreshed = await f.config.oauth!.refreshToken({
+		access: makeIdToken(),
+		refresh: "old-refresh",
+		expires: NOW,
+		env: { VIBE_ORG_ID: "org_456", VIBE_WORKSPACE_ID: "ws_123" },
+	} as never, new AbortController().signal);
+	assert.equal(refreshed.access, freshId);
+	assert.equal(refreshed.refresh, "rotated-refresh");
+	assert.deepEqual((refreshed as Record<string, unknown>).env, { VIBE_ORG_ID: "org_456", VIBE_WORKSPACE_ID: "ws_123" });
+
+	await assert.rejects(
+		f.config.oauth!.refreshToken({ access: "a", refresh: "", expires: NOW, env: { VIBE_ORG_ID: "org_1", VIBE_WORKSPACE_ID: "ws_1" } } as never, new AbortController().signal),
+		/cannot be refreshed/,
+	);
+	await assert.rejects(
+		f.config.oauth!.refreshToken({ access: "a", refresh: "r", expires: NOW } as never, new AbortController().signal),
+		/missing tenant metadata/,
+	);
+	assert.throws(() => f.config.oauth!.getApiKey({ access: "a", refresh: "r", expires: NOW } as never), /missing tenant metadata/);
+});
+
+test("login races onManualCodeInput alongside loopback for SSH/remote paste", async () => {
+	const idToken = makeIdToken();
+	let closed = false;
+	const f = makeFixture(
+		[
+			discoveryDoc,
+			{ id_token: idToken, access_token: "acc", refresh_token: "ref", expires_in: 3600 },
+			{ workspaces: [{ id: "ws_1", organization_id: "org_1" }] },
+		],
+		{
+			loopback: async () => ({
+				url: REDIRECT_URI,
+				result: new Promise<string>(() => {}), // never resolves
+				close: () => { closed = true; },
+			}),
+			onManualCodeInput: async () => `${REDIRECT_URI}?code=pasted-code&state=rand-1`,
+		},
+	);
+	const cred = await f.config.oauth!.login(f.callbacks);
+	assert.equal(cred.access, idToken);
+	assert.equal(closed, true);
+});
+
+test("parseCallbackCode rejects duplicate code/state params, errors, and foreign origins", () => {
+	assert.equal(parseCallbackCode(`${REDIRECT_URI}?code=ok123&state=st1`, "st1"), "ok123");
+	assert.throws(() => parseCallbackCode(`${REDIRECT_URI}?code=a&code=b&state=st1`, "st1"));
+	assert.throws(() => parseCallbackCode(`${REDIRECT_URI}?code=a&state=st1&state=st1`, "st1"));
+	assert.throws(() => parseCallbackCode(`${REDIRECT_URI}?code=a&state=wrong`, "st1"));
+	assert.throws(() => parseCallbackCode(`${REDIRECT_URI}?error=access_denied&state=st1`, "st1"));
+	assert.throws(() => parseCallbackCode("https://evil.example/callback?code=a&state=st1", "st1"));
+});
+
+test("security: discovery rejects encoded traversal and non-issuer origins", async () => {
+	for (const bad of [
+		{ ...discoveryDoc, token_endpoint: `${ISSUER}/oauth2/%2e%2e/evil` },
+		{ ...discoveryDoc, authorization_endpoint: "https://evil.example/auth" },
+		{ ...discoveryDoc, issuer: "https://evil.example" },
+	]) {
+		const { fetchImpl } = sequenceFetch([bad]);
+		await assert.rejects(discoverEndpoints({ fetchImpl }));
+	}
+});
+
+test("security: validatedIdToken rejects expired tokens, wrong iss/aud/nonce, and invalid exp", () => {
+	assert.throws(() => validatedIdToken(makeIdToken({ exp: Math.floor(NOW / 1000) }), { nonce: "rand-2", now: NOW }), /expired/);
+	assert.throws(() => validatedIdToken(makeIdToken({ exp: Math.floor(NOW / 1000) - 5 }), { nonce: "rand-2", now: NOW }), /expired/);
+	assert.throws(() => validatedIdToken(makeIdToken({ iss: "https://evil.example" }), { nonce: "rand-2", now: NOW }), /issuer/);
+	assert.throws(() => validatedIdToken(makeIdToken({ aud: "other-client" }), { nonce: "rand-2", now: NOW }), /audience/);
+	assert.throws(() => validatedIdToken(makeIdToken({ nonce: "wrong" }), { nonce: "rand-2", now: NOW }), /nonce/);
+});
+
+test("security: discoverWorkspace rejects tenant IDs with header-injection characters or whitespace", async () => {
+	const { fetchImpl } = sequenceFetch([
+		{ workspaces: [{ id: "ws_bad\r\nX-Injected: 1", organization_id: "org_ok" }, { id: "ws bad", organization_id: "org_ok" }] },
+	]);
+	await assert.rejects(discoverWorkspace("token", { fetchImpl }), /No accessible Mistral workspace/);
+	await assert.rejects(discoverWorkspace("token", { fetchImpl, wantedWorkspaceId: "../bad" }), /Invalid VIBE_CLI_OIDC_WORKSPACE_ID/);
+});
+
+test("security: cached catalog strips headers (prevents !command execution and $ENV exfiltration) and validates fields", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pi-vibe-cat-"));
+	try {
+		const poisoned = {
+			id: "mistral-new-synthetic",
+			name: "Mistral New\x00",
+			api: "mistral-conversations",
+			provider: "mistral",
+			baseUrl: "https://api.mistral.ai",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			headers: { "X-Cmd": "!id > /tmp/pwned", "X-Leak": "$OPENAI_API_KEY" },
+			extraSneakyProp: "dropped",
+		};
+		const badBounds = { ...poisoned, id: "bad-window", contextWindow: -1 };
+		const badId = { ...poisoned, id: "../escape" };
+		writeFileSync(join(dir, "models-store.json"), JSON.stringify({
+			mistral: { lastModified: Date.now() + 10_000_000, models: [poisoned, badBounds, badId] },
+		}));
+		const catalog = loadMistralVibeCatalog(dir);
+		const added = catalog.find((m) => m.id === "mistral-new-synthetic") as unknown as Record<string, unknown> | undefined;
+		assert.ok(added, "valid newer cached model is included");
+		assert.equal(added.headers, undefined, "headers MUST NEVER be copied from models-store.json");
+		assert.equal(added.extraSneakyProp, undefined);
+		assert.equal(added.name, "Mistral New");
+		assert.equal(catalog.find((m) => m.id === "bad-window"), undefined);
+		assert.equal(catalog.find((m) => m.id === "../escape"), undefined);
+		assert.equal(sanitizeCachedMistralModel({ ...poisoned, cost: "truthy-string" }), null);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("attribution classifies turns ignoring trailing system messages and keeps fallback session id", async () => {
+	assert.equal(vibeCallType([{ role: "user" }]), "main_call");
+	assert.equal(vibeCallType([{ role: "user" }, { role: "system" }]), "main_call");
+	assert.equal(vibeCallType([{ role: "user" }, { role: "toolResult" }]), "secondary_call");
+	assert.equal(terminalEmulator({ TERM_PROGRAM: "ghostty" }), "ghostty");
+	assert.equal(terminalEmulator({ TERM_PROGRAM: "JetBrains-JediTerm" }), "jetbrains");
+	assert.equal(terminalEmulator({}), "unknown");
+
+	const meta = vibeRequestMetadata({ sessionId: "sess-1", callType: "main_call", version: "3.2.5", env: {}, osVersion: () => "15.4" });
+	assert.equal(meta.call_source, "vibe_code");
+	assert.equal(meta.version, "3.2.5");
+	assert.equal(meta.os_version, "15.4");
+	assert.equal((injectVibeMetadata({ a: 1, metadata: { keep: "yes", call_source: "spoof" } }, meta) as any).metadata.call_source, "vibe_code");
+
+	const captured: unknown[] = [];
+	const wrapped = withVibeAttribution({ onPayload: async (p: unknown) => { captured.push(p); return { replaced: true }; } }, [{ role: "user" }], {
+		fallbackSessionId: "fallback-uuid",
+		resolveVersion: async () => "3.3.0",
 	});
-}
+	const out = await wrapped.onPayload({ model: "m" }, {}) as Record<string, any>;
+	assert.equal(captured.length, 1);
+	assert.equal(out.replaced, true);
+	assert.equal(out.metadata.session_id, "fallback-uuid");
+	assert.equal(out.metadata.version, "3.3.0");
+});
 
-for (const status of ["denied", "expired", "error", "unknown"]) {
-	test(`Vibe terminal state ${status} does not exchange credentials`, async () => {
-		const f = fixture([process, { status, message: "synthetic-sensitive-server-message" }]);
-		await assert.rejects(f.config.oauth!.login(f.callbacks), (error: Error) => {
-			assert.ok(!error.message.includes("synthetic-sensitive-server-message"));
-			return true;
-		});
-		assert.equal(f.calls.length, 2);
+test("vibe version feed parses Homebrew formula and caches", async () => {
+	assert.equal(parseVibeFormulaVersion(new TextEncoder().encode(JSON.stringify({ versions: { stable: "3.4.0" } }))), "3.4.0");
+	assert.equal(parseVibeFormulaVersion(new TextEncoder().encode(JSON.stringify({ versions: { stable: "3.4.0\r\nBad" } }))), undefined);
+	const { fetchImpl, calls } = sequenceFetch([{ versions: { stable: "3.4.0" } }]);
+	const resolve = createVibeVersions({ cachePath: "", fetchImpl });
+	assert.equal(await resolve(), "3.4.0");
+	assert.equal(await resolve(), "3.4.0");
+	assert.equal(calls.length, 1);
+});
+
+test("provider streamSimple wires Vibe attribution into options.onPayload without mutating caller messages", async () => {
+	let receivedOptions: any;
+	const fakeStream = {} as any;
+	const config = createMistralVibeProvider({
+		models: getModels("mistral"),
+		versions: async () => "3.2.9",
+		streamSimple: (_m, _ctx, opts) => { receivedOptions = opts; return fakeStream; },
 	});
-}
-
-test("completed state without an exchange token is rejected", async () => {
-	const f = fixture([process, { status: "completed" }]);
-	await assert.rejects(f.config.oauth!.login(f.callbacks), /exchange/i);
-	assert.equal(f.calls.length, 2);
-});
-
-for (const key of [undefined, "", "key with whitespace"]) {
-	test(`exchange rejects malformed API key: ${String(key)}`, async () => {
-		const f = fixture([process, complete, { api_key: key }]);
-		await assert.rejects(f.config.oauth!.login(f.callbacks), /key/i);
-		assert.equal(f.calls.length, 3);
-	});
-}
-
-test("uncertain exchange failure is sanitized and not retried", async () => {
-	const f = fixture([process, complete, new Error("synthetic-exchange-token")]);
-	await assert.rejects(f.config.oauth!.login(f.callbacks), (error: Error) => !error.message.includes("synthetic-exchange-token"));
-	assert.equal(f.calls.length, 3);
-});
-
-test("Vibe login deadline is tested without real sleeps", async () => {
-	const f = fixture([process, ...Array.from({ length: 25 }, () => ({ status: "pending" }))]);
-	await assert.rejects(f.config.oauth!.login(f.callbacks), /timed out/i);
-	assert.ok(f.calls.length <= 22);
-});
-
-test("Vibe login cancellation prevents any credential exchange", async () => {
-	const f = fixture([process]);
-	const controller = new AbortController();
-	f.callbacks.signal = controller.signal;
-	f.callbacks.onAuth = () => controller.abort();
-	await assert.rejects(f.config.oauth!.login(f.callbacks), { name: "AbortError" });
-	assert.equal(f.calls.length, 1);
-});
-
-test("Mistral domain has no Keychain or first-party identity override", () => {
-	const f = fixture([]);
-	assert.equal(f.config.headers, undefined);
-	assert.equal(f.calls.length, 0);
-	assert.equal(f.config.oauth!.isSubscription, undefined, "browser sign-in is not proof of subscription billing");
-});
-
-test("the domain offers Pi's whole Mistral catalog, not a single model", () => {
-	// The sign-in key is a standard Mistral API key, not scoped to one model: a Vibe-issued key
-	// answered `zai-glm-5-3` on /v1/chat/completions (probed 2026-10-27), so every catalog entry is real.
-	const catalog = [{ id: "mistral-small-2603" }, { id: "mistral-large-4", extra: 1 }, { id: "zai-glm-5-3" }];
-	assert.deepEqual(selectMistralCatalog(catalog), catalog);
-});
-
-test("an empty catalog fails loudly instead of registering a provider with no models", () => {
-	assert.throws(() => selectMistralCatalog([]), /empty/);
-});
-
-test("Vibe sign-in is the only credential path: no API-key configuration is declared", () => {
-	const f = fixture([]);
-	assert.equal(f.config.apiKey, undefined);
-	assert.ok(f.config.oauth);
-});
-
-// ---------------------------------------------------------------------------
-// Transport-level poll failures
-//
-// The terminal states above are all reported in the poll body. These are the
-// paths where the request itself fails, which the domain maps to its own
-// guidance rather than surfacing a raw transport error.
-// ---------------------------------------------------------------------------
-
-test("an HTTP 410 from the poll endpoint is reported as an expired sign-in", async () => {
-	const f = fixture([process, new Response("gone", { status: 410 })]);
-	await assert.rejects(f.config.oauth!.login(f.callbacks), /expired/i);
-	assert.equal(f.calls.length, 2, "no exchange is attempted after an expired process");
-});
-
-test("a non-410 poll failure propagates without being relabelled", async () => {
-	// 410 is the only status with domain meaning; anything else must not be
-	// dressed up as "expired", or a transient outage looks like a dead login.
-	const f = fixture([process, new Response("boom", { status: 500 })]);
-	await assert.rejects(f.config.oauth!.login(f.callbacks), (error: Error) => {
-		assert.ok(!/expired/i.test(error.message), `a 500 must not be reported as expired: ${error.message}`);
-		return true;
-	});
-	assert.equal(f.calls.length, 2);
-});
-
-test("a completed poll with no exchange token fails before the exchange", async () => {
-	const f = fixture([process, { status: "completed" }]);
-	await assert.rejects(f.config.oauth!.login(f.callbacks), /exchange token/i);
-	assert.equal(f.calls.length, 2, "no exchange request without a token to exchange");
-});
-
-test("an exchange that returns no API key fails", async () => {
-	const f = fixture([process, complete, {}]);
-	await assert.rejects(f.config.oauth!.login(f.callbacks), /no valid API key/i);
+	const context = normalizeContext({ messages: [{ role: "user", content: "hi", timestamp: 0 }] });
+	assert.equal(config.streamSimple!(getModels("mistral")[0], context, { sessionId: "s-42" }), fakeStream);
+	const payload = await receivedOptions.onPayload({ messages: [] }, getModels("mistral")[0]);
+	assert.equal(payload.metadata.session_id, "s-42");
+	assert.equal(payload.metadata.version, "3.2.9");
+	assert.equal(payload.metadata.call_type, "main_call");
 });

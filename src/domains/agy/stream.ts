@@ -1,19 +1,16 @@
 /**
  * Inference for the Antigravity subscription over `cloudcode-pa`.
  *
- * Pi's built-in Google adapter cannot be used: it drives the @google/genai SDK
- * and rejects a custom fetch. So this builds the standard Gemini request with
- * Pi's own exported conversion helpers, wraps it in the v1internal envelope
- * (project, requestId, model, userAgent, requestType, request), streams
- * `:streamGenerateContent?alt=sse`, unwraps each `response`, and assembles Pi
- * events with the same semantics as the built-in adapter (text/thinking blocks,
- * tool calls with thought signatures, usage, stop reasons).
- *
- * The envelope field names come from descriptors embedded in the `agy` binary.
- * The client identity is verified for account/project discovery (the backend
- * gates on the User-Agent, which cloudcode.ts sets to the Antigravity client);
- * which optional fields the backend requires here remains unverified, and
- * rejections are described with a credential-safe report (see describeFailure).
+ * Aligned with `agy 1.5.26` wire captures (matching Ask's `AgyRequestEncoder`,
+ * `AgyConversation`, `AgyToolSchema`, `AgyExchange`, and `AgyThoughtSignature`):
+ *   - envelope `userAgent: "antigravity"`, `requestType: "agent"`,
+ *     `requestId: "agent/<cascadeId>/<epochMs>/<trajectoryId>/<stepIndex>"`
+ *   - `systemInstruction` carries `role: "user"`
+ *   - tool declarations use uppercase Gemini OpenAPI `parameters` schemas
+ *   - `thinkingConfig` carries `includeThoughts: true` and `thinkingLevel`
+ *   - `sessionId` and `labels` track per-conversation trajectory & step state
+ *   - optional one-shot best-effort `/v1internal:writeTrajectoryAcls` before turn 1
+ *   - Gemini 2.5+ and orchestrator/worker calls sign replayed unsigned tool calls
  */
 import {
 	calculateCost, createAssistantMessageEventStream,
@@ -21,18 +18,22 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { buildBaseOptions } from "@earendil-works/pi-ai/api/simple-options";
 import {
-	convertMessages, convertTools, isThinkingPart, mapStopReasonString, resolveGoogleFunctionCallingMode,
-	retainThoughtSignature, supportsGoogleStrictToolSampling,
+	convertMessages, isThinkingPart, mapStopReasonString, retainThoughtSignature,
 } from "@earendil-works/pi-ai/api/google-shared";
 import { collapseSystemMessages, getCurrentTools, getInitialSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import { getSystemMessageText } from "@earendil-works/pi-ai/utils/text";
 import { sanitizeSurrogates } from "@earendil-works/pi-ai/utils/sanitize-unicode";
 import type { ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { iterateSse, validSecret, type FetchImplementation } from "../../shared/index.ts";
-import { describeFailure, PROJECT_ID_RE, requestHeaders, USER_AGENT } from "./cloudcode.ts";
+import {
+	CLIENT_VERSION, describeFailure, PROJECT_ID_RE, requestHeaders, writeTrajectoryAcls,
+} from "./cloudcode.ts";
 import { signReplayedFunctionCalls } from "./thought-signature.ts";
+import { toGeminiToolParameters } from "./tool-schema.ts";
+import type { AgyVersionResolver } from "./versions.ts";
 
 export const API_ID = "agy-cloudcode";
+export const ENVELOPE_USER_AGENT = "antigravity";
 const HEADER_TIMEOUT_MS = 120_000;
 const ERROR_BODY_LIMIT = 64 * 1024;
 const BLOCK_REASON_RE = /^[A-Z_]{3,64}$/;
@@ -55,8 +56,105 @@ export function decodeApiKey(value: string | undefined): { token: string; projec
 
 type Json = Record<string, unknown>;
 
-/** The inner, standard Gemini request. Mirrors the built-in adapter's parameter building. */
-export function buildGeminiRequest(model: Model<never>, context: TranscriptContext, options: SimpleStreamOptions | undefined): Json {
+export interface AgyTurnSnapshot {
+	cascadeId: string;
+	trajectoryId: string;
+	sessionId: string;
+	requestIndex: number;
+	stepIndex: number;
+	timestampMillis: number;
+	usedClaude: boolean;
+	usedNonGemini: boolean;
+	requestId: string;
+	labelRequestId: string;
+}
+
+function randomSignedInt64String(): string {
+	const bytes = crypto.getRandomValues(new Uint8Array(8));
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	return view.getBigInt64(0, false).toString();
+}
+
+/** Per-conversation trajectory, session, and step state matching `agy 1.5.26`. */
+export class AgyConversation {
+	readonly cascadeId: string;
+	readonly trajectoryId: string;
+	readonly sessionId: string;
+	readonly writesAcl: boolean;
+	private readonly nowMillis: () => number;
+	private requestIndex = 0;
+	private stepIndex = 0;
+	private usedClaude = false;
+	private usedNonGemini = false;
+	private aclClaimed = false;
+
+	constructor(options: {
+		cascadeId?: string;
+		trajectoryId?: string;
+		sessionId?: string;
+		writesAcl?: boolean;
+		nowMillis?: () => number;
+	} = {}) {
+		this.cascadeId = options.cascadeId ?? crypto.randomUUID().toLowerCase();
+		this.trajectoryId = options.trajectoryId ?? crypto.randomUUID().toLowerCase();
+		this.sessionId = options.sessionId ?? randomSignedInt64String();
+		this.writesAcl = options.writesAcl ?? false;
+		this.nowMillis = options.nowMillis ?? Date.now;
+	}
+
+	claimAcl(): string | undefined {
+		if (!this.writesAcl || this.aclClaimed) return undefined;
+		this.aclClaimed = true;
+		return this.trajectoryId;
+	}
+
+	nextTurn(modelId: string): AgyTurnSnapshot {
+		const lower = modelId.toLowerCase();
+		if (lower.startsWith("claude-")) this.usedClaude = true;
+		if (!lower.startsWith("gemini-")) this.usedNonGemini = true;
+		const requestIndex = this.requestIndex++;
+		const stepIndex = ++this.stepIndex;
+		const timestampMillis = Math.trunc(this.nowMillis());
+		return {
+			cascadeId: this.cascadeId,
+			trajectoryId: this.trajectoryId,
+			sessionId: this.sessionId,
+			requestIndex,
+			stepIndex,
+			timestampMillis,
+			usedClaude: this.usedClaude,
+			usedNonGemini: this.usedNonGemini,
+			requestId: `agent/${this.cascadeId}/${timestampMillis}/${this.trajectoryId}/${stepIndex}`,
+			labelRequestId: `${this.trajectoryId}-${requestIndex}`,
+		};
+	}
+}
+
+const WIRE_THINKING_LEVEL: Record<string, string> = {
+	minimal: "MINIMAL",
+	low: "LOW",
+	medium: "MEDIUM",
+	high: "HIGH",
+};
+
+function thinkingLevelFor(modelId: string, reasoning?: string): string | undefined {
+	if (reasoning && WIRE_THINKING_LEVEL[reasoning.toLowerCase()]) {
+		return WIRE_THINKING_LEVEL[reasoning.toLowerCase()];
+	}
+	const lower = modelId.toLowerCase();
+	for (const [suffix, wire] of Object.entries(WIRE_THINKING_LEVEL)) {
+		if (lower.endsWith(`-${suffix}`) && lower.length > suffix.length + 1) return wire;
+	}
+	return undefined;
+}
+
+/** The inner, standard Gemini request aligned with `agy 1.5.26`. */
+export function buildGeminiRequest(
+	model: Model<never>,
+	context: TranscriptContext,
+	options: SimpleStreamOptions | undefined,
+	turn?: AgyTurnSnapshot,
+): Json {
 	const normalized = collapseSystemMessages(context);
 	const base = buildBaseOptions(model as never, normalized as never, options as never, undefined);
 	const contents = convertMessages(model as never, normalized as never);
@@ -67,45 +165,76 @@ export function buildGeminiRequest(model: Model<never>, context: TranscriptConte
 	const generationConfig: Json = {};
 	if (base.temperature !== undefined) generationConfig.temperature = base.temperature;
 	if (base.maxTokens !== undefined) generationConfig.maxOutputTokens = base.maxTokens;
-	// The reasoning variant is chosen by the model id (for example "-high"), so only ask for thought parts.
-	if (model.reasoning) generationConfig.thinkingConfig = { includeThoughts: true };
+	if (model.reasoning) {
+		const level = thinkingLevelFor(model.id, options?.reasoning);
+		generationConfig.thinkingConfig = {
+			includeThoughts: true,
+			...(level ? { thinkingLevel: level } : {}),
+		};
+	}
 
 	const request: Json = { contents };
 	const systemText = initialSystem ? getSystemMessageText(initialSystem as never) : "";
-	if (systemText) request.systemInstruction = { parts: [{ text: sanitizeSurrogates(systemText) }] };
+	if (systemText) request.systemInstruction = { role: "user", parts: [{ text: sanitizeSurrogates(systemText) }] };
 	if (tools.length > 0) {
-		const strict = supportsGoogleStrictToolSampling(model.id);
-		request.tools = convertTools(tools as never, false, strict);
-		const mode = resolveGoogleFunctionCallingMode(tools as never, (options as { toolChoice?: string } | undefined)?.toolChoice, strict);
-		if (mode !== undefined) request.toolConfig = { functionCallingConfig: { mode } };
+		request.tools = [{
+			functionDeclarations: tools.map((tool) => ({
+				name: tool.name,
+				description: tool.description,
+				parameters: toGeminiToolParameters(tool.parameters),
+			})),
+		}];
 	}
 	if (Object.keys(generationConfig).length > 0) request.generationConfig = generationConfig;
+	if (turn) {
+		request.sessionId = turn.sessionId;
+		request.labels = {
+			cascade_id: turn.cascadeId,
+			last_step_index: String(turn.stepIndex),
+			request_id: turn.labelRequestId,
+			root_cascade_id: turn.cascadeId,
+			trajectory_id: turn.trajectoryId,
+			trajectory_source: "CORTEX_TRAJECTORY_SOURCE_CLI",
+			used_claude: turn.usedClaude ? "true" : "false",
+			used_claude_conservative: turn.usedClaude ? "true" : "false",
+			used_non_gemini_model: turn.usedNonGemini ? "true" : "false",
+		};
+	}
 	return request;
 }
 
-export function buildEnvelope(model: Model<never>, request: Json, projectId: string, newId: () => string): Json {
+export function buildEnvelope(
+	model: Model<never>,
+	request: Json,
+	projectId: string,
+	newIdOrTurn: (() => string) | AgyTurnSnapshot,
+): Json {
+	const requestId = typeof newIdOrTurn === "function" ? `agent/${newIdOrTurn()}` : newIdOrTurn.requestId;
 	return {
 		project: projectId,
-		requestId: `pi-${newId()}`,
+		requestId,
 		model: model.id,
-		userAgent: USER_AGENT,
+		userAgent: ENVELOPE_USER_AGENT,
 		requestType: "agent",
-		userPromptId: newId(),
 		request,
 	};
 }
 
 let toolCallCounter = 0;
 
-interface Deps { baseUrl: string; fetchImpl?: FetchImplementation; now?: () => number; newId?: () => string }
+interface Deps {
+	baseUrl: string;
+	fetchImpl?: FetchImplementation;
+	now?: () => number;
+	newId?: () => string;
+	versions?: AgyVersionResolver;
+	conversation?: AgyConversation;
+	writesAcl?: boolean;
+}
 
 /**
  * Read at most `limit` bytes of an error body, for a diagnostic message.
- *
- * The read is raced against `signal`: a provider can return a status and then
- * hold the connection open without sending the body, and `reader.read()` never
- * settles for a stream that is open but idle. Without this a stalled error
- * response would hang the caller with no way to recover.
+ * Raced against `signal` so a stalled error body cannot hang the caller.
  */
 async function readBounded(response: Response, limit: number, signal?: AbortSignal): Promise<string> {
 	try {
@@ -140,7 +269,10 @@ async function readBounded(response: Response, limit: number, signal?: AbortSign
 
 export function createAgyStreamSimple(deps: Deps): NonNullable<ProviderConfig["streamSimple"]> {
 	const now = deps.now ?? Date.now;
-	const newId = deps.newId ?? (() => crypto.randomUUID());
+	const conversation = deps.conversation ?? new AgyConversation({
+		writesAcl: deps.writesAcl ?? false,
+		nowMillis: now,
+	});
 	return (model, context, options) => {
 		const stream = createAssistantMessageEventStream();
 		const output: Json & { content: Array<Json>; usage: Json; stopReason: string } = {
@@ -154,10 +286,23 @@ export function createAgyStreamSimple(deps: Deps): NonNullable<ProviderConfig["s
 			try {
 				options?.signal?.throwIfAborted();
 				const { token, projectId } = decodeApiKey(options?.apiKey);
-				const request = buildGeminiRequest(model as never, context, options);
-				let envelope: unknown = buildEnvelope(model as never, request, projectId, newId);
+				const version = deps.versions ? await deps.versions(options?.signal) : CLIENT_VERSION;
+				const turn = conversation.nextTurn(model.id);
+				const request = buildGeminiRequest(model as never, context, options, turn);
+				let envelope: unknown = buildEnvelope(model as never, request, projectId, deps.newId ?? turn);
 				const replaced = await options?.onPayload?.(envelope, model);
 				if (replaced !== undefined) envelope = replaced;
+
+				const aclTrajectoryId = conversation.claimAcl();
+				if (aclTrajectoryId) {
+					await writeTrajectoryAcls(token, aclTrajectoryId, {
+						baseUrl: deps.baseUrl,
+						version,
+						fetchImpl: deps.fetchImpl,
+						signal: options?.signal,
+					});
+					options?.signal?.throwIfAborted();
+				}
 
 				// Bound only the wait for response headers; the stream itself runs until done or aborted.
 				const controller = new AbortController();
@@ -169,10 +314,10 @@ export function createAgyStreamSimple(deps: Deps): NonNullable<ProviderConfig["s
 				try {
 					response = await (deps.fetchImpl ?? fetch)(`${deps.baseUrl}/v1internal:streamGenerateContent?alt=sse`, {
 						method: "POST",
-						headers: { ...requestHeaders(token), Accept: "text/event-stream" },
+						headers: requestHeaders(token, version),
 						body: JSON.stringify(envelope), redirect: "error", signal: controller.signal,
 					});
-				} catch (error) {
+				} catch {
 					options?.signal?.throwIfAborted();
 					if (controller.signal.aborted) throw new Error("Antigravity did not respond in time.");
 					throw new Error("Antigravity network request failed.");

@@ -191,7 +191,10 @@ test("the catalog request carries the bearer token and refuses redirects", async
 		return json({ models: [entry()] });
 	}) as FetchImplementation);
 	await provider.refreshModels?.(refreshContext({ access: "token-synthetic" }));
-	assert.equal(seen?.url, "https://chatgpt.com/backend-api/codex/models");
+	assert.equal(seen?.url, "https://chatgpt.com/backend-api/codex/models?client_version=0.174.0");
+	const h = new Headers(seen?.init?.headers);
+	assert.equal(h.get("originator"), "codex_cli_rs");
+	assert.equal(h.get("version"), "0.174.0");
 	const headers = seen?.init?.headers as Record<string, string>;
 	assert.equal(headers.Authorization, "Bearer token-synthetic");
 	assert.equal(seen?.init?.redirect, "error", "a redirect on a credentialed call must not be followed");
